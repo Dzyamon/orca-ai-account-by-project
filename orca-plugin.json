@@ -1,0 +1,32 @@
+{
+  "manifestVersion": 2,
+  "id": "ai-account-by-project",
+  "name": "AI account by project",
+  "version": "0.3.2",
+  "description": "Picks the account of every Orca agent provider (Claude, Codex, OpenCode, Devin, Antigravity) and per-agent env such as GEMINI_CLI_HOME from the project folder (mapping in ai-account-by-project.json in Orca's data folder).",
+  "engines": {
+    "orca": ">=1.4.313"
+  },
+  "license": "MIT",
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before",
+        "onError": "pass"
+      }
+    ]
+  }
+}

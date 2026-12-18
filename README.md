@@ -1,0 +1,143 @@
+# AI account by project (Orca plugin)
+
+Picks the account each [Orca](https://github.com/stablyai/orca) agent runs on from the project
+folder, so client work never lands on the wrong subscription. Optionally names a **spare**
+account per project, used only while the main one is at its usage limit.
+
+Unofficial community plugin. Tested on **Windows with Claude accounts**. Codex, OpenCode, Devin
+and Antigravity accounts, and macOS/Linux, follow the same code paths but are not tested live
+yet: reports are welcome.
+
+## Why
+
+Orca keeps one selected account per provider for the whole app. With accounts from several
+companies, every new chat or agent uses whichever one was picked last. This plugin selects the
+right one when you focus a project and when an agent starts in a terminal.
+
+## What it does
+
+- **On focus:** when you switch to a workspace, it selects that project's account for every
+  provider the mapping names (`orca account select`). New chats and agents there use it.
+- **On terminal launch:** an agent started in a terminal gets its project's account for that
+  one launch (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), without changing the app-wide selection.
+- **Spare account:** a rule may name a spare for its main account. The plugin uses the main
+  account unless Orca's usage readings show it at its limit, the spare while it is limited, and
+  the main one again once its limit window has reset. A project never moves to an account its
+  own rule does not name.
+- **Per-agent environment:** variables added to one agent's terminal launches in a project, for
+  example a separate `GEMINI_CLI_HOME`.
+
+Every provider is optional per project. A provider nobody names is never touched.
+
+## Install
+
+In Orca: **Settings → Plugins**, add the community marketplace, find *AI account by project*.
+Or from a terminal:
+
+```sh
+orca plugin install Dzyamon/orca-ai-account-by-project
+```
+
+Orca shows the access the plugin gets (full access: it runs its own code) and asks you to approve.
+
+## Set up the mapping
+
+The mapping is your own file, `ai-account-by-project.json`, in Orca's data folder:
+
+| System | Path |
+| --- | --- |
+| Windows | `%APPDATA%\orca\ai-account-by-project.json` |
+| macOS | `~/Library/Application Support/orca/ai-account-by-project.json` |
+| Linux | `~/.config/orca/ai-account-by-project.json` |
+
+The plugin does nothing until this file exists. It is read fresh on every event, so edits apply
+at once. See [`config.example.json`](config.example.json):
+
+```json
+{
+  "default": { "label": "Personal", "accounts": { "claude": "system" } },
+  "rules": [
+    { "path": "C:\\work\\client-a", "label": "Client A", "accounts": { "claude": "<account id>" } },
+    { "path": "C:\\work\\company", "label": "Company",
+      "accounts": { "claude": "<main account id>" },
+      "spares": { "claude": "<spare account id>" } }
+  ]
+}
+```
+
+- `accounts` maps a provider (`claude`, `codex`, `opencode`, `devin`, `antigravity`) to an
+  account id from `orca account list --agent <provider>`, or `system` for the provider's own
+  login. Antigravity has no `system`.
+- `rules[].path` matches that folder and everything under it. The most specific rule wins. A
+  worktree Orca keeps outside its project is matched by its project folder.
+- A provider a rule does not name comes from a broader rule, then from `default`.
+- `spares` names a spare for the main account **of the same entry**. A rule with a main account
+  and no spare has none, even when `default` has one.
+- `env` maps an agent id (`gemini`, `claude`, `codex`, …) to variables for its terminal
+  launches: `"env": { "gemini": { "GEMINI_CLI_HOME": "C:\\Users\\me\\gemini-client-a" } }`.
+  `ORCA_*` names are refused.
+- `"enabled": false` stops the plugin without uninstalling it. `followFocus` and `launchHook`
+  turn each half off.
+- `limits` (optional): `{ "limitPercent": 100, "keepSparePercent": 90, "windows": ["session", "weekly"] }`.
+
+### How the spare is chosen
+
+1. The main account, while it is under `limitPercent` in every listed window.
+2. The spare, while the main account is limited. If both are limited, the one that resets first.
+3. The main account again once its limited window has reset. While the spare is in use and the
+   main one is still at `keepSparePercent` or more, it stays on the spare.
+4. With no usage reading for the main account: whichever of the two is selected now.
+
+The choice is made when you focus a workspace and when an agent starts, not in the middle of a
+running session.
+
+## Command line (optional)
+
+Clone this repository to get a small CLI (Node 22+). It edits the same mapping file.
+
+```sh
+node bin/ops.mjs list                      # the rules
+node bin/ops.mjs add <path> --label "Client A" --claude "<id, label or email>"
+node bin/ops.mjs add <path> --claude-spare "<id, label or email>"   # or: none
+node bin/ops.mjs remove <path>
+node bin/ops.mjs status                    # selected accounts, usage, the choice per rule and why
+node bin/ops.mjs dry-run                   # every Orca workspace and what focusing it would do
+node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
+```
+
+`sync` is useful right before something starts agents for a project you are not focused on.
+
+## What it touches
+
+- Runs the `orca` CLI: `orca account list` and `orca account select`.
+- Reads two files in Orca's data folder: `claude-profiles/selected-host` (which Claude account
+  is selected) and `orca-usage-readings.json` (how much of each account's limit is used).
+- Reads its own mapping file. The CLI also writes it, with a backup of the previous version.
+- It does not read credentials or tokens, does not use the network, and collects nothing.
+
+## Limits
+
+- The selection is app-wide per provider. With two projects open, the last focused one decides
+  what the next chat uses. Running sessions keep their account.
+- Chats started in a workspace you are not focused on use whatever is selected at that moment.
+  Orca has no hook for chat launches; only terminal launches are set per launch.
+- The usage readings file and the Claude pointer file are Orca internals, not a public API. A
+  future Orca release may change them. The plugin then falls back to the main account, or keeps
+  the current selection when there is no reading.
+- Orca has its own account switching at a usage limit. It may move a session to any saved
+  account; this plugin goes back to the project's own accounts the next time you focus it.
+- Remote (SSH) and WSL workspaces are left alone.
+
+## Uninstall
+
+`orca plugin uninstall dzyamon.ai-account-by-project`, then delete the mapping file if you no
+longer want it. The plugin leaves the last selected accounts as they are.
+
+## Development
+
+```sh
+orca plugin validate .
+orca plugin test .
+```
+
+MIT licence.

@@ -1,0 +1,222 @@
+// The plugin's behaviour, with every side effect passed in so tests can run it without Orca.
+import { SYSTEM, accountFromPointer, chooseAccount, limitStatus, pathFromWorkspaceId, profileHome, providerOfAgent, resolveTargets, sameAccount } from './core.mjs'
+
+const HOOK_BUDGET_MS = 1500 // Orca gives a hook 2 s; stay under it
+const FOCUS_DEBOUNCE_MS = 300
+const RESYNC_AFTER_LAUNCH_MS = 20000
+const LIST_CACHE_MS = 60000
+
+/**
+ * deps: {
+ *   readConfig(): config | null             parsed mapping file, or null when missing/invalid
+ *   readClaudePointer(): string | null      claude-profiles/selected-host, null if absent
+ *   listAccounts(provider): Promise<list>   normalized `orca account list --agent <provider>`
+ *   selectAccount(provider, id): Promise    `orca account select --agent <provider> --account <id>`
+ *   homeExists(path): boolean
+ *   readReadings(): object | null          Orca's orca-usage-readings.json, null if unreadable
+ *   orcaDataDir, userHome: string; codexHome?: string (Codex's own default home)
+ *   host: { call(method, params?) }         Orca host API
+ *   log(msg), setTimeout, clearTimeout
+ * }
+ */
+export function createSwitcher(deps) {
+  const setT = deps.setTimeout ?? setTimeout
+  const clearT = deps.clearTimeout ?? clearTimeout
+  const lists = new Map() // provider -> { at, list }
+  let chain = Promise.resolve()
+  let focusTimer = null
+  let resyncTimer = null
+  let lastFocusId = null
+  const now = () => (deps.now ? deps.now() : Date.now())
+
+  const config = () => {
+    const c = deps.readConfig()
+    return c && c.enabled ? c : null
+  }
+
+  async function accountList(provider, fresh) {
+    const hit = lists.get(provider)
+    if (!fresh && hit && now() - hit.at < LIST_CACHE_MS) return hit.list
+    const list = await deps.listAccounts(provider)
+    lists.set(provider, { at: now(), list })
+    return list
+  }
+
+  async function currentAccount(provider) {
+    if (provider === 'claude') {
+      const text = deps.readClaudePointer()
+      if (text !== null) return accountFromPointer(text)
+    }
+    return (await accountList(provider, true)).active
+  }
+
+  async function workspacePaths(workspaceId) {
+    let workspacePath = pathFromWorkspaceId(workspaceId)
+    let projectId = typeof workspaceId === 'string' && workspaceId.includes('::') ? workspaceId.split('::')[0] : null
+    if (!workspacePath) {
+      const list = await deps.host.call('workspace.list', {})
+      const row = (list?.workspaces ?? []).find((w) => w.id === workspaceId)
+      if (row) {
+        if (row.hostId && row.hostId !== 'local') return null // SSH / remote runtimes: leave alone
+        workspacePath = row.path
+        projectId = row.projectId ?? projectId
+      }
+    }
+    let projectPath = null
+    if (projectId) {
+      try {
+        const projects = await deps.host.call('project.list', {})
+        projectPath = (projects?.projects ?? []).find((p) => p.id === projectId)?.path ?? null
+      } catch {
+        projectPath = null
+      }
+    }
+    return workspacePath || projectPath ? { workspacePath, projectPath } : null
+  }
+
+  async function targetFor(cfg, workspaceId) {
+    if (!workspaceId) return null
+    const paths = await workspacePaths(workspaceId)
+    if (!paths) return null
+    if (/^\\\\wsl(\.localhost|\$)\\/i.test(paths.workspacePath ?? '') || /^\/\/wsl\.localhost\//i.test(paths.workspacePath ?? '')) return null
+    return { ...resolveTargets(cfg, paths), ...paths }
+  }
+
+  /** Primary or spare for one provider, from Orca's usage readings (see core.chooseAccount). */
+  async function decide(cfg, provider, a) {
+    if (!a.spare) return { account: a.account, choice: 'primary', reason: 'no spare' }
+    const current = await currentAccount(provider).catch(() => null)
+    let readings = null
+    try {
+      readings = deps.readReadings ? deps.readReadings() : null
+    } catch {
+      readings = null
+    }
+    const t = now()
+    const status = (id) => (readings ? limitStatus(readings, provider, id, t, cfg.limits) : { state: 'unknown' })
+    return chooseAccount({ primary: a.account, spare: a.spare, current, primaryStatus: status(a.account), spareStatus: status(a.spare), now: t })
+  }
+
+  /** Switch one provider's global account, one switch at a time, skipping no-ops. */
+  function ensureSelected(provider, account, why) {
+    const run = chain.then(async () => {
+      const was = await currentAccount(provider)
+      if (was !== null && sameAccount(was, account)) return false
+      deps.log(`${provider}: select ${account} (was ${was ?? 'none'}): ${why}`)
+      await deps.selectAccount(provider, account)
+      lists.delete(provider)
+      return true
+    })
+    chain = run.catch((e) => deps.log(`${provider}: select ${account} failed: ${e?.message ?? e}`))
+    return run
+  }
+
+  async function syncToWorkspace(workspaceId, why) {
+    const cfg = config()
+    if (!cfg) return null
+    const t = await targetFor(cfg, workspaceId)
+    if (!t) return null
+    const where = t.workspacePath ?? t.projectPath
+    await Promise.all(
+      Object.entries(t.accounts).map(async ([provider, a]) => {
+        const d = await decide(cfg, provider, a)
+        const which = a.spare ? ` ${d.choice}: ${d.reason}` : ''
+        return ensureSelected(provider, d.account, `${why} ${where} -> ${a.label} (${a.via})${which}`).catch(() => {})
+      })
+    )
+    return t
+  }
+
+  async function syncToFocus(why) {
+    const ctx = await deps.host.call('workspace.readContext', {})
+    if (ctx?.workspaceId) return syncToWorkspace(ctx.workspaceId, why)
+    return null
+  }
+
+  function onWorkspaceChanged(payload) {
+    const cfg = config()
+    if (!cfg || !cfg.followFocus) return
+    const id = payload?.context?.workspaceId
+    if (!id) return
+    // workspace.changed also fires when terminals open or close; only a new focus matters.
+    if (focusTimer) clearT(focusTimer)
+    focusTimer = setT(() => {
+      focusTimer = null
+      const changed = id !== lastFocusId
+      lastFocusId = id
+      if (!changed) return
+      syncToWorkspace(id, 'focus').catch((e) => deps.log(`focus sync failed: ${e?.message ?? e}`))
+    }, FOCUS_DEBOUNCE_MS)
+  }
+
+  function scheduleResync() {
+    const cfg = config()
+    if (!cfg || !cfg.followFocus) return
+    if (resyncTimer) clearT(resyncTimer)
+    resyncTimer = setT(() => {
+      resyncTimer = null
+      syncToFocus('back to focused workspace').catch((e) => deps.log(`resync failed: ${e?.message ?? e}`))
+    }, RESYNC_AFTER_LAUNCH_MS)
+  }
+
+  /** Select before the pane starts, within the hook budget, then follow focus again. */
+  async function selectBeforeLaunch(provider, account, why) {
+    if (sameAccount((await currentAccount(provider).catch(() => null)) ?? '', account)) return
+    const switched = ensureSelected(provider, account, why)
+    await Promise.race([switched.catch(() => {}), new Promise((r) => setT(r, HOOK_BUDGET_MS))])
+    scheduleResync()
+  }
+
+  /** agent.launch.before: terminal launches only (Orca does not hook chat launches). */
+  async function onLaunch(event, next) {
+    const cfg = config()
+    if (!cfg || !cfg.launchHook || !event.workspaceId) return undefined
+    const t = await targetFor(cfg, event.workspaceId)
+    if (!t) return undefined
+    const agent = String(event.agent).toLowerCase()
+    const where = t.workspacePath ?? t.projectPath
+    const add = { ...(t.env[agent]?.vars ?? {}) }
+    const provider = providerOfAgent(agent)
+    const target = provider ? t.accounts[provider] : null
+    // Everything below may call the orca CLI; a slow answer must not hold the launch past the hook budget.
+    const pickAccount = async () => {
+      const chosen = (await decide(cfg, provider, target)).account
+      const why = `launch in ${where} -> ${target.label}`
+      const isSystem = sameAccount(chosen, SYSTEM)
+      if (provider === 'claude') {
+        if (isSystem) {
+          // An env var cannot unset CLAUDE_CONFIG_DIR; Orca's claude function re-reads the selection.
+          await selectBeforeLaunch(provider, SYSTEM, why)
+        } else {
+          const home = profileHome(deps.orcaDataDir, chosen)
+          if (deps.homeExists(home)) add.CLAUDE_CONFIG_DIR = home
+          else deps.log(`claude: profile home missing, launch left unchanged: ${home}`)
+        }
+      } else if (provider === 'codex') {
+        // Orca passes CODEX_HOME when the pane opens; ~/.codex is Codex's own default.
+        const home = isSystem
+          ? (deps.codexHome ?? `${deps.userHome}\\.codex`)
+          : (await accountList('codex', false).catch(() => ({ accounts: [] }))).accounts.find((a) => sameAccount(a.id, chosen))?.home
+        if (home) add.CODEX_HOME = home
+        else await selectBeforeLaunch(provider, chosen, why)
+      } else {
+        await selectBeforeLaunch(provider, chosen, why)
+      }
+      return true
+    }
+    if (target) {
+      const done = await Promise.race([pickAccount().catch((e) => (deps.log(`${agent}: account for launch failed: ${e?.message ?? e}`), true)), new Promise((r) => setT(() => r(false), HOOK_BUDGET_MS))])
+      if (!done) deps.log(`${agent}: account for the launch in ${where} not ready in ${HOOK_BUDGET_MS} ms, launch left as Orca set it`)
+    }
+    if (Object.keys(add).length === 0) return undefined
+    deps.log(`${agent}: launch in ${where} -> ${t.label}: ${Object.entries(add).map(([k, v]) => `${k}=${v}`).join(' ')}`)
+    return next({ ...event, env: { ...event.env, ...add } })
+  }
+
+  function dispose() {
+    if (focusTimer) clearT(focusTimer)
+    if (resyncTimer) clearT(resyncTimer)
+  }
+
+  return { onWorkspaceChanged, onLaunch, syncToFocus, syncToWorkspace, targetFor, decide, dispose, idle: () => chain }
+}

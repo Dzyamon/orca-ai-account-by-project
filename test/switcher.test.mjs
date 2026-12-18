@@ -1,0 +1,234 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+import { parseConfig } from '../src/core.mjs'
+import { createSwitcher } from '../src/switcher.mjs'
+
+const ACME = '33333333-3333-4333-8333-333333333333'
+const GLOBEX = '11111111-1111-4111-8111-111111111111'
+const STD = '22222222-2222-4222-8222-222222222222'
+const DATA = 'C:\\Users\\user\\AppData\\Roaming\\orca'
+const home = (id) => `${DATA}\\claude-profiles\\${id}\\home`
+const ACME_WS = 'aaaa0001::C:\\Projects\\acme::workspace:0001'
+const GLOBEX_WS = 'aaaa0002::C:\\Projects\\globex'
+const config = parseConfig(readFileSync(new URL('./fixture-orca-data/ai-account-by-project.json', import.meta.url), 'utf8'))
+// All providers, Globex on System default, a Gemini home for acme.
+const multi = parseConfig(
+  JSON.stringify({
+    default: { accounts: { claude: 'system', codex: 'system' } },
+    rules: [
+      {
+        path: 'C:\\Projects\\acme',
+        accounts: { claude: ACME, codex: 'cx-acme', opencode: 'oc-acme', antigravity: 'agy-acme' },
+        env: { gemini: { GEMINI_CLI_HOME: 'C:\\Users\\user\\gemini-acme' } }
+      }
+    ]
+  })
+)
+
+function fake({ claude = home(GLOBEX), others = {}, focus = null, cfg = config, readings = null, now = Date.now() } = {}) {
+  const state = { claude, active: { codex: 'system', opencode: 'system', devin: 'system', antigravity: null, ...others }, selects: [], lists: 0 }
+  const timers = []
+  const sw = createSwitcher({
+    orcaDataDir: DATA,
+    userHome: 'C:\\Users\\user',
+    readConfig: () => cfg,
+    readReadings: () => (typeof readings === 'function' ? readings() : readings),
+    now: () => now,
+    readClaudePointer: () => state.claude,
+    listAccounts: async (p) => {
+      state.lists++
+      return { active: state.active[p], accounts: p === 'codex' ? [{ id: 'cx-acme', home: 'C:\\codex-homes\\xia' }] : [] }
+    },
+    selectAccount: async (p, id) => {
+      state.selects.push(`${p}=${id}`)
+      if (p === 'claude') state.claude = id === 'system' ? '' : home(id)
+      else state.active[p] = id
+    },
+    homeExists: () => true,
+    log: () => {},
+    host: {
+      call: async (method) => {
+        if (method === 'workspace.readContext') return focus ? { workspaceId: focus, branch: '', displayName: '', terminals: [] } : null
+        if (method === 'project.list') return { projects: [], truncated: false }
+        if (method === 'workspace.list') return { workspaces: [], truncated: false }
+        throw new Error(method)
+      }
+    },
+    setTimeout: (fn) => (timers.push(fn), timers.length),
+    clearTimeout: () => {}
+  })
+  const tick = () => new Promise((r) => setImmediate(r))
+  const flush = async () => {
+    for (let i = 0; i < 5; i++) {
+      while (timers.length) await timers.shift()()
+      await tick()
+      await sw.idle()
+    }
+  }
+  return { sw, state, flush }
+}
+
+const next = (e) => e
+const launch = (agent, workspaceId) => ({ agent, workspaceId, workspaceKind: 'folder', command: agent, env: {} })
+const focusOn = (sw, id) => sw.onWorkspaceChanged({ context: { workspaceId: id, branch: '', displayName: '', terminals: [] } })
+
+test('focus: acme selects Acme, globex goes back to Globex Main', async () => {
+  const { sw, state, flush } = fake()
+  focusOn(sw, ACME_WS)
+  await flush()
+  focusOn(sw, GLOBEX_WS)
+  await flush()
+  assert.deepEqual(state.selects, [`claude=${ACME}`, `claude=${GLOBEX}`])
+})
+
+test('focus: no switch when it already matches, and terminal-only changes are ignored', async () => {
+  const { sw, state, flush } = fake()
+  focusOn(sw, GLOBEX_WS)
+  await flush()
+  sw.onWorkspaceChanged({ context: { workspaceId: GLOBEX_WS, branch: '', displayName: '', terminals: [{ id: 't' }] } })
+  await flush()
+  assert.deepEqual(state.selects, [])
+})
+
+test('focus: every provider a project names is switched; unnamed ones are left alone', async () => {
+  const { sw, state, flush } = fake({ cfg: multi, claude: '' })
+  focusOn(sw, ACME_WS)
+  await flush()
+  assert.deepEqual(state.selects.sort(), [`antigravity=agy-acme`, `claude=${ACME}`, `codex=cx-acme`, `opencode=oc-acme`])
+  focusOn(sw, GLOBEX_WS)
+  await flush()
+  // default names claude and codex only: opencode and antigravity stay on the acme accounts
+  assert.deepEqual(state.selects.slice(4).sort(), ['claude=system', 'codex=system'])
+})
+
+test('launch: Claude in acme gets CLAUDE_CONFIG_DIR without touching the global selection', async () => {
+  const { sw, state } = fake()
+  const out = await sw.onLaunch(launch('claude', ACME_WS), next)
+  assert.equal(out.env.CLAUDE_CONFIG_DIR, home(ACME))
+  assert.deepEqual(state.selects, [])
+})
+
+test('launch: Claude in globex while Acme is selected gets the Globex Main home', async () => {
+  const { sw, state } = fake({ claude: home(ACME), focus: ACME_WS })
+  const out = await sw.onLaunch(launch('claude', GLOBEX_WS), next)
+  assert.equal(out.env.CLAUDE_CONFIG_DIR, home(GLOBEX))
+  assert.deepEqual(state.selects, [])
+})
+
+test('launch: a Claude System default target switches to system, then follows focus again', async () => {
+  const { sw, state, flush } = fake({ claude: home(ACME), focus: ACME_WS, cfg: multi })
+  assert.equal(await sw.onLaunch(launch('claude', GLOBEX_WS), next), undefined)
+  assert.deepEqual(state.selects, ['claude=system'])
+  await flush()
+  assert.ok(state.selects.includes(`claude=${ACME}`))
+})
+
+test('launch: Codex gets CODEX_HOME (managed home, or ~/.codex for system)', async () => {
+  const { sw } = fake({ cfg: multi })
+  assert.equal((await sw.onLaunch(launch('codex', ACME_WS), next)).env.CODEX_HOME, 'C:\\codex-homes\\xia')
+  assert.equal((await sw.onLaunch(launch('codex', GLOBEX_WS), next)).env.CODEX_HOME, 'C:\\Users\\user\\.codex')
+})
+
+test('launch: OpenCode and Antigravity are selected before the pane starts', async () => {
+  const { sw, state } = fake({ cfg: multi })
+  assert.equal(await sw.onLaunch(launch('opencode', ACME_WS), next), undefined)
+  assert.equal(await sw.onLaunch(launch('agy', ACME_WS), next), undefined)
+  assert.deepEqual(state.selects, ['opencode=oc-acme', 'antigravity=agy-acme'])
+})
+
+test('launch: Gemini gets its per-project env (GEMINI_CLI_HOME); other projects are unchanged', async () => {
+  const { sw } = fake({ cfg: multi })
+  assert.equal((await sw.onLaunch(launch('gemini', ACME_WS), next)).env.GEMINI_CLI_HOME, 'C:\\Users\\user\\gemini-acme')
+  assert.equal(await sw.onLaunch(launch('gemini', GLOBEX_WS), next), undefined)
+})
+
+test('disabled config and launches without a workspace are left alone', async () => {
+  const off = fake({ cfg: { ...config, enabled: false } })
+  assert.equal(await off.sw.onLaunch(launch('claude', ACME_WS), next), undefined)
+  const { sw } = fake()
+  assert.equal(await sw.onLaunch({ ...launch('claude', null) }, next), undefined)
+})
+
+const NOW = 1_800_000_000_000
+const sec = (ms) => Math.floor(ms / 1000)
+const usageOf = (id, pct, resetsAtMs, readAtMs = NOW - 60000) => ({ version: 1, series: { [`local|claude|${id}|session`]: { points: [[sec(readAtMs), pct, sec(resetsAtMs)]] } } })
+const merge = (...rs) => ({ version: 1, series: Object.assign({}, ...rs.map((r) => r.series)) })
+
+test('spare: primary ok -> Globex Main, even when the spare was selected', async () => {
+  const { sw, state, flush } = fake({ claude: home(STD), now: NOW, readings: usageOf(GLOBEX, 6, NOW + 3600e3) })
+  focusOn(sw, GLOBEX_WS)
+  await flush()
+  assert.deepEqual(state.selects, [`claude=${GLOBEX}`])
+})
+
+test('spare: primary limited -> Globex Spare, and focus does not flip it back', async () => {
+  const { sw, state, flush } = fake({ claude: home(GLOBEX), now: NOW, readings: usageOf(GLOBEX, 100, NOW + 3600e3) })
+  focusOn(sw, GLOBEX_WS)
+  await flush()
+  focusOn(sw, 'x::C:\\Users\\user')
+  await flush()
+  focusOn(sw, GLOBEX_WS)
+  await flush()
+  assert.deepEqual(state.selects, [`claude=${STD}`])
+  assert.equal(state.claude, home(STD))
+})
+
+test('spare: primary window reset -> back to Globex Main', async () => {
+  const { sw, state, flush } = fake({ claude: home(STD), now: NOW + 3601e3, readings: usageOf(GLOBEX, 100, NOW + 3600e3) })
+  focusOn(sw, GLOBEX_WS)
+  await flush()
+  assert.deepEqual(state.selects, [`claude=${GLOBEX}`])
+})
+
+test('spare: no usage signal -> keep whichever of primary/spare is selected', async () => {
+  for (const [current, selects] of [[STD, []], [GLOBEX, []], [ACME, [`claude=${GLOBEX}`]]]) {
+    const { sw, state, flush } = fake({ claude: home(current), now: NOW, readings: null })
+    focusOn(sw, GLOBEX_WS)
+    await flush()
+    assert.deepEqual(state.selects, selects, current)
+  }
+})
+
+test('spare: terminal launch in globex while the primary is limited gets the spare home', async () => {
+  const { sw, state } = fake({ claude: home(GLOBEX), now: NOW, readings: usageOf(GLOBEX, 100, NOW + 3600e3) })
+  const e = await sw.onLaunch(launch('claude', GLOBEX_WS), next)
+  assert.equal(e.env.CLAUDE_CONFIG_DIR, home(STD))
+  assert.deepEqual(state.selects, [])
+})
+
+test('spare: Acme has no spare and stays on Acme even when limited', async () => {
+  const readings = merge(usageOf(ACME, 100, NOW + 3600e3), usageOf(GLOBEX, 100, NOW + 3600e3))
+  const { sw, state, flush } = fake({ claude: home(STD), now: NOW, readings })
+  focusOn(sw, ACME_WS)
+  await flush()
+  assert.deepEqual(state.selects, [`claude=${ACME}`])
+  const e = await sw.onLaunch(launch('claude', ACME_WS), next)
+  assert.equal(e.env.CLAUDE_CONFIG_DIR, home(ACME))
+})
+
+test('launch: a slow account lookup does not hold the launch; per-agent env still applies', async () => {
+  const cfg = parseConfig(JSON.stringify({ default: { accounts: { opencode: 'oc-main' }, spares: { opencode: 'oc-spare' }, env: { opencode: { FOO: 'bar' } } } }))
+  const timers = []
+  const logs = []
+  const sw = createSwitcher({
+    orcaDataDir: DATA,
+    userHome: 'C:\\Users\\user',
+    readConfig: () => cfg,
+    readClaudePointer: () => null,
+    readReadings: () => null,
+    listAccounts: () => new Promise(() => {}), // the orca CLI never answers
+    selectAccount: async () => assert.fail('must not select'),
+    homeExists: () => true,
+    log: (m) => logs.push(m),
+    host: { call: async (m) => (m === 'project.list' ? { projects: [] } : m === 'workspace.list' ? { workspaces: [] } : null) },
+    setTimeout: (fn) => (timers.push(fn), timers.length),
+    clearTimeout: () => {}
+  })
+  const pending = sw.onLaunch(launch('opencode', GLOBEX_WS), next)
+  for (let i = 0; i < 20 && timers.length === 0; i++) await new Promise((r) => setImmediate(r))
+  timers.shift()() // the hook budget runs out
+  const e = await pending
+  assert.equal(e.env.FOO, 'bar')
+  assert.ok(logs.some((l) => /not ready/.test(l)))
+})

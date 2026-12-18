@@ -1,0 +1,22 @@
+{
+  "enabled": true,
+  "followFocus": true,
+  "launchHook": true,
+  "default": {
+    "label": "Personal",
+    "accounts": { "claude": "system" }
+  },
+  "rules": [
+    {
+      "path": "C:\\work\\client-a",
+      "label": "Client A",
+      "accounts": { "claude": "<account id from: orca account list --agent claude>" }
+    },
+    {
+      "path": "C:\\work\\company",
+      "label": "Company",
+      "accounts": { "claude": "<main account id>" },
+      "spares": { "claude": "<spare account id>" }
+    }
+  ]
+}
