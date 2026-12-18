@@ -31,6 +31,12 @@ Every provider is optional per project. A provider nobody names is never touched
 
 ## In Orca
 
+| Main account in use | Spare in use | Light theme |
+| --- | --- | --- |
+| ![The panel with the main account in use and a limit forecast](docs/panel-dark.png) | ![The panel after the main account reached its limit](docs/panel-spare-dark.png) | ![The panel in Orca's light theme](docs/panel-light.png) |
+
+The screenshots show sample accounts.
+
 - **Panel "AI account"** in the right sidebar:
   - **Now:** the focused project, the account in use for each provider and why, how much of its
     limit is used and when it resets.
@@ -45,10 +51,10 @@ Every provider is optional per project. A provider nobody names is never touched
     switches.
   - A switch at the top pauses the plugin.
 - **Status bar item:** the account of the focused project, marked when the spare is in use.
-  Clicking it syncs now.
+  Clicking it opens the panel.
 - **Notification:** when a project moves to its spare account, and when it is back on the main
   one. It can be turned off in the panel or in the plugin's settings.
-- **Commands:** *Sync account now* and *Pause or resume switching*.
+- **Commands:** *Open the AI account panel*, *Sync account now* and *Pause or resume switching*.
 
 ## Install
 
@@ -160,8 +166,10 @@ node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
 - Remote (SSH) and WSL workspaces are left alone.
 - The panel sets accounts and spares. Per-agent `env`, `followFocus`, `launchHook` and the
   usage windows are set in the file.
-- A click on the status bar item syncs; it does not open the panel. A plugin cannot add a field
-  to Orca's "add project" dialog: a new project appears in the panel's Project list once Orca has it.
+- *Open the AI account panel* shows the panel in the right sidebar of the open project. With no
+  project open, Orca has no sidebar to show it in and the command says so.
+- A plugin cannot add a field to Orca's "add project" dialog: a new project appears in the
+  panel's Project list once Orca has it.
 
 ## Uninstall
 

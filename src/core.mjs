@@ -21,6 +21,26 @@ export function normalizePath(p) {
   return s.toLowerCase()
 }
 
+/**
+ * The key Orca gave this plugin (`<publisher>.<id>`), picked from `orca plugin list`: a worker is not
+ * told its own key. With several copies loaded (a development folder beside an installed one), the
+ * copy in `dir` wins, then a live one, then the one with this version.
+ */
+export function pickPluginKey(plugins, id, { dir = '', version = null, panel = null } = {}) {
+  if (typeof id !== 'string' || id === '') return null
+  const mine = (Array.isArray(plugins) ? plugins : []).filter((p) => {
+    const key = typeof p?.pluginKey === 'string' ? p.pluginKey : ''
+    if (key !== id && !key.endsWith(`.${id}`)) return false
+    return !panel || (Array.isArray(p.panels) && p.panels.some((x) => x?.id === panel))
+  })
+  const here = normalizePath(dir)
+  const score = (p) =>
+    (here && normalizePath(p.source?.reference) === here ? 4 : 0) + (p.status === 'running' || p.status === 'idle' ? 2 : 0) + (version && p.version === version ? 1 : 0)
+  let best = null
+  for (const p of mine) if (!best || score(p) > score(best)) best = p
+  return best ? best.pluginKey : null
+}
+
 /** True when `child` is `parent` or inside it. */
 export function isUnder(child, parent) {
   const c = normalizePath(child)

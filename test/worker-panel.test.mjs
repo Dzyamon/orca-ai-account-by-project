@@ -262,3 +262,33 @@ test('limits.set: "stay on the spare until below" cannot be saved above "move to
   assert.deepEqual(saved().limits, { limitPercent: 60, keepSparePercent: 60 })
   await worker.deactivate()
 })
+
+test('open command: finds its own key, opens the panel through the Orca CLI, and says so in plain words', async () => {
+  const listed = { plugins: [{ pluginKey: 'local.ai-account-by-project', version: '0.6.0', status: 'running', panels: [{ id: 'accounts' }] }] }
+  const calls = []
+  const me = { id: 'ai-account-by-project', version: '0.6.0', dir: '', key: null }
+  const run = async (args) => (calls.push(args.join(' ')), args[1] === 'list' ? listed : {})
+  assert.match(await main.openOwnPanel(run, me), /panel is open/)
+  assert.deepEqual(calls, ['plugin list', 'plugin open local.ai-account-by-project --panel accounts'])
+  await main.openOwnPanel(run, me)
+  assert.equal(calls.length, 3, 'the key is asked for once')
+  assert.equal(calls[2], 'plugin open local.ai-account-by-project --panel accounts')
+
+  const refuse = (code, message) => async (args) => {
+    if (args[1] === 'list') return listed
+    throw Object.assign(new Error(message), { code })
+  }
+  assert.match(await main.openOwnPanel(refuse('no_workspace', 'No workspace is open.'), me), /^Open a project in Orca first/)
+  assert.equal(me.key, null, 'a failure forgets the key')
+  assert.match(await main.openOwnPanel(refuse('plugin_not_running', 'The plugin is disabled.'), me), /^The panel could not be opened: The plugin is disabled\./)
+  assert.match(await main.openOwnPanel(async () => ({ plugins: [] }), me), /^Orca does not list this plugin/)
+  assert.match(await main.openOwnPanel(async () => { throw new Error('spawn orca ENOENT') }, me), /could not be opened: spawn orca ENOENT/)
+})
+
+test('open command in a dry run only logs, and the status bar item points at it', async () => {
+  const worker = await start()
+  assert.equal(await worker.command('open'), 'Dry run: the panel was not opened.')
+  const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8'))
+  assert.deepEqual(manifest.contributes.commands.map((c) => c.id), ['open', 'sync', 'toggle'])
+  assert.equal(manifest.contributes.statusBarItems[0].command, 'open')
+})

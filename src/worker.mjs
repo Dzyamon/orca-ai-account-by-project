@@ -4,12 +4,13 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameS
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CONFIG_FILE, PROVIDERS, defaultConfigPath, parseConfig, readAccountList } from './core.mjs'
+import { CONFIG_FILE, PROVIDERS, defaultConfigPath, parseConfig, pickPluginKey, readAccountList } from './core.mjs'
 import { EMPTY_MAPPING, PROVIDER_NAMES, accountLabel, buildPanelState, focusRows, plainReason, setEnabled, setEntry, setLimits, statusLine } from './mapping.mjs'
 import { orcaCli as findOrcaCli, orcaDataDir as findOrcaDataDir } from './paths.mjs'
 import { createSwitcher } from './switcher.mjs'
 
 const STATUS_ITEM = 'account'
+const PANEL = 'accounts'
 const UI_BACKUPS_KEPT = 20
 const HISTORY_FILE = 'ai-account-by-project-history.json'
 const HISTORY_KEPT = 10
@@ -20,7 +21,17 @@ let disposables = []
 function runOrca(cli, args) {
   return new Promise((resolve, reject) => {
     execFile(cli, [...args, '--json'], { timeout: 15000, windowsHide: true, maxBuffer: 4 << 20 }, (err, stdout, stderr) => {
-      if (err) return reject(new Error(`${err.message} ${String(stderr || stdout).slice(0, 300)}`))
+      if (err) {
+        // A refused command still prints JSON: keep its code (such as no_workspace) and its own words.
+        let refused = null
+        try {
+          refused = JSON.parse(stdout).error
+        } catch {
+          // not JSON: the process itself failed
+        }
+        if (refused?.message) return reject(Object.assign(new Error(refused.message), { code: refused.code }))
+        return reject(new Error(`${err.message} ${String(stderr || stdout).slice(0, 300)}`))
+      }
       try {
         resolve(JSON.parse(stdout).result)
       } catch (e) {
@@ -35,11 +46,33 @@ function fail(code, message) {
   return Object.assign(new Error(message), { code })
 }
 
-function pluginVersion() {
+const PLUGIN_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
+
+function pluginManifest() {
   try {
-    return JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'orca-plugin.json'), 'utf8')).version ?? null
+    const m = JSON.parse(readFileSync(join(PLUGIN_DIR, 'orca-plugin.json'), 'utf8'))
+    return { id: m.id ?? null, version: m.version ?? null }
   } catch {
-    return null
+    return { id: null, version: null }
+  }
+}
+
+/**
+ * Shows this plugin's panel in Orca's right sidebar. The plugin API has no call for that, so this
+ * goes through `orca plugin open`, the same way the worker switches accounts. `run(args)` runs the
+ * Orca CLI; `me` is `{ id, version, dir, key }` and keeps the key once it is known.
+ * Returns the line Orca shows the user.
+ */
+export async function openOwnPanel(run, me) {
+  try {
+    if (!me.key) me.key = pickPluginKey((await run(['plugin', 'list']))?.plugins, me.id, { dir: me.dir, version: me.version, panel: PANEL })
+    if (!me.key) return 'Orca does not list this plugin, so the panel could not be opened. Open "AI account" in the right sidebar.'
+    await run(['plugin', 'open', me.key, '--panel', PANEL])
+    return 'The "AI account" panel is open in the right sidebar.'
+  } catch (e) {
+    me.key = null // asked again next time: the plugin may have been reinstalled under another key
+    if (e?.code === 'no_workspace') return 'Open a project in Orca first: the panel sits in the right sidebar of a project.'
+    return `The panel could not be opened: ${String(e?.message ?? e).slice(0, 200)}`
   }
 }
 
@@ -54,7 +87,8 @@ export default function activate(orca) {
   const pointer = env.ORCA_CLAUDE_PROFILE_POINTER || join(orcaDataDir, 'claude-profiles', 'selected-host')
   const readingsFile = join(orcaDataDir, 'orca-usage-readings.json')
   const historyPath = join(dirname(configPath), HISTORY_FILE)
-  const version = pluginVersion()
+  const { id: pluginId, version } = pluginManifest()
+  const me = { id: pluginId, version, dir: PLUGIN_DIR, key: null }
   const lastChoice = new Map() // `<provider>|<primary>` -> 'primary' | 'spare'
   const said = new Set()
   let lastConfigError = null
@@ -395,6 +429,11 @@ export default function activate(orca) {
       return focusRows(view, lists)
         .map((r, i) => `${r.name}: ${r.accountLabel}${r.spare ? ` (${r.reason})` : ''}${view.results[i].switched ? ', switched now' : ''}`)
         .join('\n')
+    }),
+    orca.commands.register('open', async () => {
+      if (!dryRun) return openOwnPanel((args) => runOrca(orcaCli, args), me)
+      orca.log(`[dry run] would run: orca plugin open <this plugin> --panel ${PANEL}`)
+      return 'Dry run: the panel was not opened.'
     }),
     orca.commands.register('toggle', async () => {
       const cur = readMapping()

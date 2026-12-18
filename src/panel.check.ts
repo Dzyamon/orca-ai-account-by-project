@@ -9,5 +9,7 @@ export default defineCheck({
   noMapping: { requests: { 'state.get': emptyState } },
   paused: { requests: { 'state.get': { ...sampleState, enabled: false } } },
   brokenFile: { requests: { 'state.get': { ...sampleState, focus: null, error: 'rules[0].path must be an absolute path' } } },
+  // No project in focus and no accounts listed: the form and the sections under it fit in one frame.
+  noFocus: { requests: { 'state.get': { ...sampleState, focus: null, overview: [] } } },
   light: { theme: 'light', requests: { 'state.get': onSpareState } }
 })

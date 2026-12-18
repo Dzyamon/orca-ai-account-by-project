@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { accountFromPointer, accountWindows, chooseAccount, defaultConfigPath, findAccount, limitForecast, limitStatus, isUnder, parseConfig, pathFromWorkspaceId, profileHome, providerOfAgent, readAccountList, resolveTargets } from '../src/core.mjs'
+import { accountFromPointer, accountWindows, chooseAccount, defaultConfigPath, findAccount, limitForecast, limitStatus, isUnder, parseConfig, pathFromWorkspaceId, pickPluginKey, profileHome, providerOfAgent, readAccountList, resolveTargets } from '../src/core.mjs'
 
 const ACME = '33333333-3333-4333-8333-333333333333'
 const GLOBEX = '11111111-1111-4111-8111-111111111111'
@@ -246,4 +246,29 @@ test('limitForecast: nothing to say when idle, flat, thin, limited already, or t
   assert.equal(f(rising.map(([at, pct]) => [at, pct, now + 600])), null) // resets in ten minutes, before it would get there
   assert.equal(f(rising.map(([at, pct]) => [at, pct, null])), null)
   assert.equal(limitForecast(null, 'claude', GLOBEX, now * 1000, LIM), null)
+})
+
+test('own plugin key: the one copy Orca lists, whoever published it', () => {
+  const panels = [{ id: 'accounts', title: 'AI account' }]
+  const other = { pluginKey: 'someone.other-plugin', version: '1.0.0', status: 'running', panels }
+  for (const key of ['local.ai-account-by-project', 'acme.ai-account-by-project', 'ai-account-by-project']) {
+    const list = [other, { pluginKey: key, version: '0.6.0', status: 'running', panels }]
+    assert.equal(pickPluginKey(list, 'ai-account-by-project', { panel: 'accounts' }), key)
+  }
+  assert.equal(pickPluginKey([other], 'ai-account-by-project', { panel: 'accounts' }), null)
+  assert.equal(pickPluginKey([{ pluginKey: 'x.my-ai-account-by-project', panels }], 'ai-account-by-project'), null, 'a longer id is another plugin')
+  assert.equal(pickPluginKey([{ pluginKey: 'local.ai-account-by-project', panels: [] }], 'ai-account-by-project', { panel: 'accounts' }), null, 'no such panel')
+  for (const bad of [null, undefined, {}, 'text', [null, 7, {}]]) assert.equal(pickPluginKey(bad, 'ai-account-by-project'), null)
+  assert.equal(pickPluginKey([other], ''), null)
+})
+
+test('own plugin key with two copies loaded: this folder, then a live one, then this version', () => {
+  const panels = [{ id: 'accounts' }]
+  const installed = { pluginKey: 'acme.ai-account-by-project', version: '0.5.0', status: 'running', panels, source: { kind: 'git', reference: 'https://example.com/repo' } }
+  const dev = { pluginKey: 'local.ai-account-by-project', version: '0.6.0', status: 'idle', panels, source: { kind: 'local-path', reference: 'C:\\Work\\plugin' } }
+  const id = 'ai-account-by-project'
+  assert.equal(pickPluginKey([installed, dev], id, { dir: 'c:/work/plugin/', version: '0.5.0' }), dev.pluginKey, 'folder beats version')
+  assert.equal(pickPluginKey([installed, dev], id, { dir: 'C:\\Elsewhere', version: '0.6.0' }), dev.pluginKey, 'both live: version decides')
+  assert.equal(pickPluginKey([{ ...installed, status: 'disabled' }, dev], id, { version: '0.5.0' }), dev.pluginKey, 'a live copy beats a matching version')
+  assert.equal(pickPluginKey([installed, dev], id), installed.pluginKey, 'nothing to tell them apart: the first')
 })
