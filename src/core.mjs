@@ -105,9 +105,12 @@ export function parseConfig(text) {
     if (typeof v !== 'number' || v < 1 || v > 100) throw new Error(`limits.${name}: a percent from 1 to 100`)
     return v
   }
+  const limitPercent = pct(lim.limitPercent, 100, 'limitPercent')
   const limits = {
-    limitPercent: pct(lim.limitPercent, 100, 'limitPercent'),
-    keepSparePercent: pct(lim.keepSparePercent, 90, 'keepSparePercent'),
+    limitPercent,
+    // "Stay on the spare until below" above "move to the spare at" would never let the main account
+    // back in before it is limited again, so it is read as the limit itself.
+    keepSparePercent: Math.min(pct(lim.keepSparePercent, 90, 'keepSparePercent'), limitPercent),
     windows: Array.isArray(lim.windows) && lim.windows.length ? lim.windows.map(String) : ['session', 'weekly']
   }
   return {
@@ -224,7 +227,7 @@ export function sameAccount(a, b) {
 const WINDOW_MS = { session: 5 * 3600e3, weekly: 7 * 24 * 3600e3 }
 
 export function limitStatus(readings, provider, accountId, nowMs, limits) {
-  const id = sameAccount(accountId, SYSTEM) ? 'default' : accountId
+  const id = seriesId(accountId)
   const series = readings?.series ?? {}
   const rank = { ok: 0, near: 1, limited: 2 }
   let worst = null
@@ -244,6 +247,66 @@ export function limitStatus(readings, provider, accountId, nowMs, limits) {
     if (!worst || rank[state] > rank[worst.state]) worst = cur
   }
   return worst ?? { state: 'unknown', window: null, pct: null, resetsAt: null, at: null }
+}
+
+const seriesId = (accountId) => (sameAccount(accountId, SYSTEM) ? 'default' : accountId)
+
+/**
+ * Every usage window of one account, for the panel's overview: [{ window, pct, resetsAt (ms),
+ * at (ms), state, hasReset }]. A window that has reset since its last reading is at 0% as far as
+ * anyone knows, and says so with hasReset. Windows with no reading are left out.
+ */
+export function accountWindows(readings, provider, accountId, nowMs, limits) {
+  const series = readings?.series ?? {}
+  const out = []
+  for (const window of limits.windows) {
+    const pts = series[`local|${provider}|${seriesId(accountId)}|${window}`]?.points
+    if (!Array.isArray(pts) || pts.length === 0) continue
+    const [at, pct, reset] = pts[pts.length - 1]
+    const resetsAt = typeof reset === 'number' ? reset * 1000 : null
+    if (resetsAt === null && nowMs - at * 1000 > (WINDOW_MS[window] ?? WINDOW_MS.weekly)) continue
+    const hasReset = resetsAt !== null && resetsAt <= nowMs
+    const state = hasReset ? 'ok' : pct >= limits.limitPercent ? 'limited' : pct >= limits.keepSparePercent ? 'near' : 'ok'
+    out.push({ window, pct: hasReset ? 0 : pct, resetsAt: hasReset ? null : resetsAt, at: at * 1000, state, hasReset })
+  }
+  return out
+}
+
+const FORECAST_FRESH_MS = 30 * 60e3
+
+/**
+ * When the account reaches its limit if it goes on as in the recent readings:
+ * { window, limitAt (ms) }, or null when there is nothing to say. Per window it looks at the
+ * readings of the running window over the last fifth of its length (one hour of a session), takes
+ * the rise from the first to the last of them, and carries it forward. Null when the last reading
+ * is older than half an hour (the account is not in use), when there are fewer than three readings
+ * or they cover too short a time, when usage is not rising, and when the window resets first.
+ */
+export function limitForecast(readings, provider, accountId, nowMs, limits) {
+  const series = readings?.series ?? {}
+  let best = null
+  for (const window of limits.windows) {
+    const pts = series[`local|${provider}|${seriesId(accountId)}|${window}`]?.points
+    if (!Array.isArray(pts) || pts.length < 3) continue
+    const [lastAt, lastPct, lastReset] = pts[pts.length - 1]
+    if (typeof lastReset !== 'number') continue
+    const at = lastAt * 1000
+    const resetsAt = lastReset * 1000
+    if (resetsAt <= nowMs || lastPct >= limits.limitPercent || nowMs - at > FORECAST_FRESH_MS) continue
+    const span = (WINDOW_MS[window] ?? WINDOW_MS.weekly) / 5
+    const recent = pts.filter((p) => typeof p[2] === 'number' && Math.abs(p[2] - lastReset) <= 120 && at - p[0] * 1000 <= span)
+    if (recent.length < 3) continue
+    const [firstAt, firstPct] = recent[0]
+    const covered = at - firstAt * 1000
+    if (covered < span / 6) continue
+    const perMs = (lastPct - firstPct) / covered
+    if (!(perMs > 0)) continue
+    const limitAt = Math.round(at + (limits.limitPercent - lastPct) / perMs)
+    // Already past with no newer reading: the account stopped being used, so the rate is gone.
+    if (limitAt <= nowMs || limitAt >= resetsAt) continue
+    if (!best || limitAt < best.limitAt) best = { window, limitAt }
+  }
+  return best
 }
 
 const iso = (ms) => new Date(ms).toISOString().replace(/:\d\d\.\d+Z$/, 'Z')

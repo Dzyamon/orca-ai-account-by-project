@@ -1,5 +1,5 @@
 // Edits to the mapping file's JSON and the data the panel and the status bar show. Pure: no I/O.
-import { PROVIDERS, SYSTEM, isUnder, normalizePath, parseConfig, resolveTargets, sameAccount } from './core.mjs'
+import { PROVIDERS, SYSTEM, accountWindows, isUnder, limitForecast, normalizePath, parseConfig, resolveTargets, sameAccount } from './core.mjs'
 
 export const EMPTY_MAPPING = { enabled: true, followFocus: true, launchHook: true, default: {}, rules: [] }
 export const PROVIDER_NAMES = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', devin: 'Devin', antigravity: 'Antigravity' }
@@ -63,6 +63,13 @@ export function setLimits(raw, { limitPercent, keepSparePercent }) {
   if (limitPercent !== undefined) next.limits.limitPercent = limitPercent
   if (keepSparePercent !== undefined) next.limits.keepSparePercent = keepSparePercent
   parseConfig(JSON.stringify(next))
+  const limit = next.limits.limitPercent ?? 100
+  const keep = next.limits.keepSparePercent ?? 90
+  if (keep > limit) {
+    // Asked for outright: refuse. A lower limit under the value already saved: bring that down with it.
+    if (keepSparePercent !== undefined) throw new Error(`Stay on the spare until below ${keep}% cannot be higher than move to the spare at ${limit}%.`)
+    next.limits.keepSparePercent = limit
+  }
   return next
 }
 
@@ -84,7 +91,81 @@ export function accountLabel(list, id) {
 /** The switcher's reason in the words the panel and the README use. */
 export const plainReason = (reason) => String(reason ?? '').replace(/\bprimary\b/g, 'main account')
 
-const usage = (u) => ({ state: u?.state ?? 'unknown', window: u?.window ?? null, pct: u?.pct ?? null, resetsAt: u?.resetsAt ?? null, at: u?.at ?? null })
+const usage = (u) => ({
+  state: u?.state ?? 'unknown',
+  window: u?.window ?? null,
+  pct: u?.pct ?? null,
+  resetsAt: u?.resetsAt ?? null,
+  at: u?.at ?? null,
+  // When it reaches its limit at the recent rate, if there is anything to say (core limitForecast).
+  limitAt: u?.forecast?.limitAt ?? null,
+  limitWindow: u?.forecast?.window ?? null
+})
+
+const DEFAULT_LIMITS = { limitPercent: 100, keepSparePercent: 90, windows: ['session', 'weekly'] }
+
+/**
+ * Every account of every provider on screen with each usage window Orca has a reading for.
+ * System default is listed only when it is the selected account or has readings of its own.
+ */
+export function accountsOverview({ providers, readings, now, limits = DEFAULT_LIMITS }) {
+  const out = []
+  for (const p of providers) {
+    if (!p.shown) continue
+    const row = (id, label) => {
+      const forecast = limitForecast(readings, p.id, id, now, limits)
+      return {
+        id,
+        label,
+        selected: p.current !== null && sameAccount(p.current, id),
+        windows: accountWindows(readings, p.id, id, now, limits),
+        limitAt: forecast?.limitAt ?? null,
+        limitWindow: forecast?.window ?? null
+      }
+    }
+    const accounts = p.accounts.map((a) => row(a.id, a.label))
+    if (p.hasSystem) {
+      const system = row(SYSTEM, 'System default')
+      if (system.selected || system.windows.length > 0) accounts.unshift(system)
+    }
+    if (accounts.length > 0) out.push({ provider: p.id, name: p.name, accounts })
+  }
+  return out
+}
+
+const CAUSES = {
+  focus: 'project in focus',
+  'back to focused workspace': 'back to the project in focus',
+  launch: 'agent started',
+  'mapping changed': 'mapping changed',
+  'limits changed': 'usage limits changed',
+  'switched on': 'switching turned on',
+  'sync now': 'Sync now'
+}
+
+/** The newest switches first, in the shape the panel shows; anything malformed in the file is dropped. */
+export function historyRows(history, limit = 10) {
+  const rows = Array.isArray(history) ? history : []
+  return rows
+    .filter((h) => h && typeof h.at === 'number' && typeof h.provider === 'string' && typeof h.to === 'string')
+    .sort((a, b) => b.at - a.at)
+    .slice(0, limit)
+    .map((h) => ({
+      at: h.at,
+      provider: h.provider,
+      name: PROVIDER_NAMES[h.provider] ?? h.provider,
+      from: h.from ?? null,
+      fromLabel: h.fromLabel ?? null,
+      to: h.to,
+      toLabel: h.toLabel ?? `account ${String(h.to).slice(0, 8)}`,
+      where: h.where ?? null,
+      label: h.label ?? null,
+      why: CAUSES[h.cause] ?? (typeof h.cause === 'string' && h.cause ? h.cause : 'project'),
+      choice: h.choice === 'spare' ? 'spare' : 'primary',
+      reason: h.reason ? plainReason(h.reason) : null,
+      dryRun: h.dryRun === true
+    }))
+}
 
 /** One line per provider for the focused workspace, from switcher.inspect(). */
 export function focusRows(view, lists = {}) {
@@ -126,7 +207,7 @@ export function statusLine({ enabled, error, rows, where }) {
  * { active, accounts, error? }; current: per provider the account selected in Orca now;
  * projects: Orca's project.list rows; view: switcher.inspect() of the focused workspace.
  */
-export function buildPanelState({ version, configPath, hasFile, raw, cfg, error, lists = {}, current = {}, projects = [], view = null, notifyOnSwitch = true, statusBar = true }) {
+export function buildPanelState({ version, configPath, hasFile, raw, cfg, error, lists = {}, current = {}, projects = [], view = null, notifyOnSwitch = true, statusBar = true, readings = null, now = Date.now(), history = [] }) {
   const source = raw ?? EMPTY_MAPPING
   const rules = Array.isArray(source.rules) ? source.rules.filter((r) => r && typeof r.path === 'string') : []
   const own = (e) => {
@@ -187,7 +268,7 @@ export function buildPanelState({ version, configPath, hasFile, raw, cfg, error,
     const best = entries.filter(holds).sort((a, b) => b.key.length - a.key.length)[0]
     focus = { key: best?.key ?? DEFAULT_KEY, title: best?.title ?? lastSegment(where ?? ''), path: where, rows: focusRows(view, lists) }
   }
-  const limits = cfg?.limits ?? { limitPercent: 100, keepSparePercent: 90 }
+  const limits = cfg?.limits ?? DEFAULT_LIMITS
   return {
     version,
     configPath,
@@ -199,6 +280,8 @@ export function buildPanelState({ version, configPath, hasFile, raw, cfg, error,
     limits: { limitPercent: limits.limitPercent, keepSparePercent: limits.keepSparePercent },
     providers,
     entries,
-    focus
+    focus,
+    overview: accountsOverview({ providers, readings, now, limits }),
+    history: historyRows(history)
   }
 }

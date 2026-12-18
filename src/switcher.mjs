@@ -1,5 +1,5 @@
 // The plugin's behaviour, with every side effect passed in so tests can run it without Orca.
-import { SYSTEM, accountFromPointer, chooseAccount, limitStatus, pathFromWorkspaceId, profileHome, providerOfAgent, resolveTargets, sameAccount } from './core.mjs'
+import { SYSTEM, accountFromPointer, chooseAccount, limitForecast, limitStatus, pathFromWorkspaceId, profileHome, providerOfAgent, resolveTargets, sameAccount } from './core.mjs'
 
 const HOOK_BUDGET_MS = 1500 // Orca gives a hook 2 s; stay under it
 const FOCUS_DEBOUNCE_MS = 300
@@ -18,6 +18,8 @@ const LIST_CACHE_MS = 60000
  *   host: { call(method, params?) }         Orca host API
  *   log(msg), setTimeout, clearTimeout
  *   onSync?(view, why)                      after each sync: what was chosen and what was switched
+ *   onSwitch?({ at, provider, from, to, cause, where, label, choice, reason })
+ *                                           after each account that was really selected, launches included
  * }
  */
 export function createSwitcher(deps) {
@@ -92,7 +94,11 @@ export function createSwitcher(deps) {
       readings = null
     }
     const t = now()
-    return { t, status: (id) => (readings ? limitStatus(readings, provider, id, t, cfg.limits) : { state: 'unknown' }) }
+    return {
+      t,
+      status: (id) => (readings ? limitStatus(readings, provider, id, t, cfg.limits) : { state: 'unknown' }),
+      forecast: (id) => (readings ? limitForecast(readings, provider, id, t, cfg.limits) : null)
+    }
   }
 
   /** Primary or spare for one provider, from Orca's usage readings (see core.chooseAccount). */
@@ -105,15 +111,20 @@ export function createSwitcher(deps) {
 
   /**
    * Switch one provider's global account, one switch at a time, skipping no-ops.
-   * Resolves { switched, was }.
+   * Resolves { switched, was }. `info` ({ cause, where, label, choice, reason }) goes to onSwitch.
    */
-  function ensureSelected(provider, account, why) {
+  function ensureSelected(provider, account, why, info = {}) {
     const run = chain.then(async () => {
       const was = await currentAccount(provider)
       if (was !== null && sameAccount(was, account)) return { switched: false, was }
       deps.log(`${provider}: select ${account} (was ${was ?? 'none'}): ${why}`)
       await deps.selectAccount(provider, account)
       lists.delete(provider)
+      try {
+        deps.onSwitch?.({ at: now(), provider, from: was, to: account, ...info })
+      } catch (e) {
+        deps.log(`after switch: ${e?.message ?? e}`)
+      }
       return { switched: true, was }
     })
     chain = run.catch((e) => deps.log(`${provider}: select ${account} failed: ${e?.message ?? e}`))
@@ -132,7 +143,7 @@ export function createSwitcher(deps) {
     const results = await Promise.all(
       Object.entries(t.accounts).map(async ([provider, a]) => {
         const d = await decide(cfg, provider, a)
-        const { status } = usageReader(cfg, provider)
+        const { status, forecast } = usageReader(cfg, provider)
         return {
           provider,
           account: d.account,
@@ -142,7 +153,10 @@ export function createSwitcher(deps) {
           spare: a.spare,
           label: a.label,
           via: a.via,
-          usage: { primary: status(a.account), spare: a.spare ? status(a.spare) : null }
+          usage: {
+            primary: { ...status(a.account), forecast: forecast(a.account) },
+            spare: a.spare ? { ...status(a.spare), forecast: forecast(a.spare) } : null
+          }
         }
       })
     )
@@ -156,7 +170,8 @@ export function createSwitcher(deps) {
     await Promise.all(
       view.results.map(async (r) => {
         const which = r.spare ? ` ${r.choice}: ${r.reason}` : ''
-        const done = await ensureSelected(r.provider, r.account, `${why} ${where} -> ${r.label} (${r.via})${which}`).catch(() => null)
+        const info = { cause: why, where, label: r.label, choice: r.choice, reason: r.spare ? r.reason : null }
+        const done = await ensureSelected(r.provider, r.account, `${why} ${where} -> ${r.label} (${r.via})${which}`, info).catch(() => null)
         r.switched = done?.switched === true
         r.was = done?.was ?? null
         r.failed = done === null
@@ -203,9 +218,9 @@ export function createSwitcher(deps) {
   }
 
   /** Select before the pane starts, within the hook budget, then follow focus again. */
-  async function selectBeforeLaunch(provider, account, why) {
+  async function selectBeforeLaunch(provider, account, why, info) {
     if (sameAccount((await currentAccount(provider).catch(() => null)) ?? '', account)) return
-    const switched = ensureSelected(provider, account, why)
+    const switched = ensureSelected(provider, account, why, info)
     await Promise.race([switched.catch(() => {}), new Promise((r) => setT(r, HOOK_BUDGET_MS))])
     scheduleResync()
   }
@@ -223,13 +238,15 @@ export function createSwitcher(deps) {
     const target = provider ? t.accounts[provider] : null
     // Everything below may call the orca CLI; a slow answer must not hold the launch past the hook budget.
     const pickAccount = async () => {
-      const chosen = (await decide(cfg, provider, target)).account
+      const d = await decide(cfg, provider, target)
+      const chosen = d.account
       const why = `launch in ${where} -> ${target.label}`
+      const info = { cause: 'launch', where, label: target.label, choice: d.choice, reason: target.spare ? d.reason : null }
       const isSystem = sameAccount(chosen, SYSTEM)
       if (provider === 'claude') {
         if (isSystem) {
           // An env var cannot unset CLAUDE_CONFIG_DIR; Orca's claude function re-reads the selection.
-          await selectBeforeLaunch(provider, SYSTEM, why)
+          await selectBeforeLaunch(provider, SYSTEM, why, info)
         } else {
           const home = profileHome(deps.orcaDataDir, chosen)
           if (deps.homeExists(home)) add.CLAUDE_CONFIG_DIR = home
@@ -241,9 +258,9 @@ export function createSwitcher(deps) {
           ? (deps.codexHome ?? `${deps.userHome}\\.codex`)
           : (await accountList('codex', false).catch(() => ({ accounts: [] }))).accounts.find((a) => sameAccount(a.id, chosen))?.home
         if (home) add.CODEX_HOME = home
-        else await selectBeforeLaunch(provider, chosen, why)
+        else await selectBeforeLaunch(provider, chosen, why, info)
       } else {
-        await selectBeforeLaunch(provider, chosen, why)
+        await selectBeforeLaunch(provider, chosen, why, info)
       }
       return true
     }

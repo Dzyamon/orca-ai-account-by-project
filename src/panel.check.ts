@@ -8,6 +8,6 @@ export default defineCheck({
   onSpare: { requests: { 'state.get': onSpareState } },
   noMapping: { requests: { 'state.get': emptyState } },
   paused: { requests: { 'state.get': { ...sampleState, enabled: false } } },
-  brokenFile: { requests: { 'state.get': { ...sampleState, error: 'rules[0].path must be an absolute path' } } },
+  brokenFile: { requests: { 'state.get': { ...sampleState, focus: null, error: 'rules[0].path must be an absolute path' } } },
   light: { theme: 'light', requests: { 'state.get': onSpareState } }
 })

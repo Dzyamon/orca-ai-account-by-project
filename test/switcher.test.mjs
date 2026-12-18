@@ -26,7 +26,7 @@ const multi = parseConfig(
   })
 )
 
-function fake({ claude = home(GLOBEX), others = {}, focus = null, cfg = config, readings = null, now = Date.now(), onSync = undefined } = {}) {
+function fake({ claude = home(GLOBEX), others = {}, focus = null, cfg = config, readings = null, now = Date.now(), onSync = undefined, onSwitch = undefined } = {}) {
   const state = { claude, active: { codex: 'system', opencode: 'system', devin: 'system', antigravity: null, ...others }, selects: [], lists: 0 }
   const timers = []
   const sw = createSwitcher({
@@ -48,6 +48,7 @@ function fake({ claude = home(GLOBEX), others = {}, focus = null, cfg = config, 
     homeExists: () => true,
     log: () => {},
     onSync,
+    onSwitch,
     host: {
       call: async (method) => {
         if (method === 'workspace.readContext') return focus ? { workspaceId: focus, branch: '', displayName: '', terminals: [] } : null
@@ -256,4 +257,50 @@ test('syncToWorkspace: says what it switched and what was selected before, and r
     ['test', [[GLOBEX, true, ACME, false]]],
     ['again', [[GLOBEX, false, GLOBEX, false]]]
   ])
+})
+
+test('onSwitch: each real switch is reported with where, why and which account; a no-op is not', async () => {
+  const seen = []
+  const { sw } = fake({ claude: home(ACME), now: NOW, onSwitch: (ev) => seen.push(ev) })
+  await sw.syncToWorkspace(GLOBEX_WS, 'focus')
+  await sw.syncToWorkspace(GLOBEX_WS, 'focus')
+  assert.deepEqual(seen, [
+    { at: NOW, provider: 'claude', from: ACME, to: GLOBEX, cause: 'focus', where: 'C:\\Projects\\globex', label: seen[0].label, choice: 'primary', reason: seen[0].reason }
+  ])
+  assert.equal(typeof seen[0].label, 'string')
+  assert.match(seen[0].reason, /no usage reading|primary/)
+})
+
+test('onSwitch: a move to the spare says so, with the reading that caused it', async () => {
+  const seen = []
+  const { sw } = fake({ claude: home(GLOBEX), now: NOW, readings: usageOf(GLOBEX, 100, NOW + 3600e3), onSwitch: (ev) => seen.push(ev) })
+  await sw.syncToWorkspace(GLOBEX_WS, 'usage')
+  assert.equal(seen.length, 1)
+  assert.deepEqual([seen[0].from, seen[0].to, seen[0].choice, seen[0].cause], [GLOBEX, SPARE, 'spare', 'usage'])
+  assert.match(seen[0].reason, /session 100%/)
+})
+
+test('onSwitch: a project without a spare has no reason line, and a launch that selects is reported as a launch', async () => {
+  const seen = []
+  const { sw } = fake({ cfg: multi, now: NOW, onSwitch: (ev) => seen.push(ev) })
+  await sw.onLaunch(launch('opencode', ACME_WS), next)
+  assert.deepEqual(seen, [{ at: NOW, provider: 'opencode', from: 'system', to: 'oc-acme', cause: 'launch', where: 'C:\\Projects\\acme', label: seen[0].label, choice: 'primary', reason: null }])
+})
+
+test('onSwitch: a listener that throws does not undo or fail the switch', async () => {
+  const { sw, state } = fake({ claude: home(ACME), onSwitch: () => { throw new Error('disk full') } })
+  const view = await sw.syncToWorkspace(GLOBEX_WS, 'focus')
+  assert.deepEqual(state.selects, [`claude=${GLOBEX}`])
+  assert.deepEqual([view.results[0].switched, view.results[0].failed], [true, false])
+})
+
+test('inspect: a steady rise is carried forward to the limit; an idle account has no forecast', async () => {
+  const pts = [[NOW - 30 * 60e3, 40], [NOW - 15 * 60e3, 55], [NOW - 60e3, 69]].map(([at, pct]) => [sec(at), pct, sec(NOW + 3 * 3600e3)])
+  const readings = { version: 1, series: { [`local|claude|${GLOBEX}|session`]: { points: pts } } }
+  const { sw } = fake({ now: NOW, readings })
+  const [r] = (await sw.inspect(GLOBEX_WS)).results
+  assert.deepEqual(r.usage.primary.forecast, { window: 'session', limitAt: NOW + 30 * 60e3 })
+  assert.equal(r.usage.spare.forecast, null)
+  const idle = fake({ now: NOW, readings: usageOf(GLOBEX, 40, NOW + 3600e3) })
+  assert.equal((await idle.sw.inspect(GLOBEX_WS)).results[0].usage.primary.forecast, null)
 })

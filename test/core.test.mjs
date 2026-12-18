@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { accountFromPointer, chooseAccount, defaultConfigPath, findAccount, limitStatus, isUnder, parseConfig, pathFromWorkspaceId, profileHome, providerOfAgent, readAccountList, resolveTargets } from '../src/core.mjs'
+import { accountFromPointer, accountWindows, chooseAccount, defaultConfigPath, findAccount, limitForecast, limitStatus, isUnder, parseConfig, pathFromWorkspaceId, profileHome, providerOfAgent, readAccountList, resolveTargets } from '../src/core.mjs'
 
 const ACME = '33333333-3333-4333-8333-333333333333'
 const GLOBEX = '11111111-1111-4111-8111-111111111111'
@@ -179,4 +179,71 @@ test('limitStatus: a reading without a reset time stops counting once it is olde
 test('profile homes use the data folder\'s own separator', () => {
   assert.equal(profileHome('C:\\data\\orca\\', 'abc'), 'C:\\data\\orca\\claude-profiles\\abc\\home')
   assert.equal(profileHome('/Users/u/Library/Application Support/orca', 'abc'), '/Users/u/Library/Application Support/orca/claude-profiles/abc/home')
+})
+
+test('parseConfig: "stay on the spare until below" is never read as higher than "move to the spare at"', () => {
+  const keep = (limits) => parseConfig(JSON.stringify({ limits })).limits.keepSparePercent
+  assert.deepEqual([keep({ limitPercent: 80 }), keep({ limitPercent: 80, keepSparePercent: 95 }), keep({ limitPercent: 95, keepSparePercent: 70 }), keep({})], [80, 80, 70, 90])
+})
+
+test('accountWindows: each window with a reading; one that has reset is at 0% and says so', () => {
+  const now = 1_800_000_000
+  const r = readingsOf({
+    [`local|claude|${GLOBEX}|session`]: [[now - 60, 100, now + H]],
+    [`local|claude|${GLOBEX}|weekly`]: [[now - 60, 92, now + 50 * H]],
+    [`local|claude|${ACME}|session`]: [[now - 2 * H, 80, now - H]],
+    [`local|claude|${ACME}|weekly`]: [[now - 200 * H, 30, null]],
+    'local|claude|default|session': [[now - 60, 12, null]]
+  })
+  const of = (id) => accountWindows(r, 'claude', id, now * 1000, LIM)
+  assert.deepEqual(of(GLOBEX), [
+    { window: 'session', pct: 100, resetsAt: (now + H) * 1000, at: (now - 60) * 1000, state: 'limited', hasReset: false },
+    { window: 'weekly', pct: 92, resetsAt: (now + 50 * H) * 1000, at: (now - 60) * 1000, state: 'near', hasReset: false }
+  ])
+  // The session has reset since it was read; the week's reading has no reset time and is too old to count.
+  assert.deepEqual(of(ACME), [{ window: 'session', pct: 0, resetsAt: null, at: (now - 2 * H) * 1000, state: 'ok', hasReset: true }])
+  assert.deepEqual(of('system').map((w) => [w.window, w.pct, w.resetsAt, w.state]), [['session', 12, null, 'ok']])
+  assert.deepEqual(of(SPARE), [])
+  assert.deepEqual(accountWindows(null, 'claude', GLOBEX, now * 1000, LIM), [])
+})
+
+test('limitForecast: the recent rise carried forward to the limit', () => {
+  const now = 1_800_000_000
+  const reset = now + 3 * H
+  const f = (series, at = now, id = GLOBEX) => limitForecast(readingsOf(series), 'claude', id, at * 1000, LIM)
+  const session = `local|claude|${GLOBEX}|session`
+  // 40% to 70% in 30 minutes is 1% a minute: 100% in another 30 minutes.
+  const rising = [[now - 1800, 40, reset], [now - 900, 55, reset], [now, 70, reset]]
+  assert.deepEqual(f({ [session]: rising }), { window: 'session', limitAt: (now + 1800) * 1000 })
+  // Twenty quiet minutes later the same readings still say the same time.
+  assert.deepEqual(f({ [session]: rising }, now + 1200), { window: 'session', limitAt: (now + 1800) * 1000 })
+  // Readings of the window before this one are not part of the rise.
+  const fresh = [[now - 1800, 95, now - 1000], [now - 900, 2, now + 4.5 * H], [now - 300, 14, now + 4.5 * H], [now, 20, now + 4.5 * H]]
+  assert.deepEqual(f({ [session]: fresh }), { window: 'session', limitAt: (now + 4000) * 1000 })
+  // The window that gets there first is the one named.
+  const week = [[now - 8 * H, 80, now + 90 * H], [now - 4 * H, 90, now + 90 * H], [now - 600, 99, now + 90 * H]]
+  const both = f({ [session]: rising, [`local|claude|${GLOBEX}|weekly`]: week })
+  assert.equal(both.window, 'weekly')
+  assert.ok(both.limitAt > now * 1000 && both.limitAt < (now + 1800) * 1000)
+  // A lower limit is reached sooner; System default reads Orca's "default" series.
+  assert.deepEqual(limitForecast(readingsOf({ [session]: rising }), 'claude', GLOBEX, now * 1000, { ...LIM, limitPercent: 85 }), { window: 'session', limitAt: (now + 900) * 1000 })
+  assert.deepEqual(f({ 'local|claude|default|session': rising }, now, 'system'), { window: 'session', limitAt: (now + 1800) * 1000 })
+})
+
+test('limitForecast: nothing to say when idle, flat, thin, limited already, or the window resets first', () => {
+  const now = 1_800_000_000
+  const reset = now + 3 * H
+  const f = (points, at = now) => limitForecast(readingsOf({ [`local|claude|${GLOBEX}|session`]: points }), 'claude', GLOBEX, at * 1000, LIM)
+  const rising = [[now - 1800, 40, reset], [now - 900, 55, reset], [now, 70, reset]]
+  assert.equal(f(rising, now + 2400), null) // last read 40 minutes ago: the account is not in use
+  // The time it gave has passed with no newer reading: the account stopped, so the rate is gone.
+  assert.equal(f([[now - 1800, 10, reset], [now - 900, 55, reset], [now, 99, reset]], now + 600), null)
+  assert.equal(f([[now - 1800, 70, reset], [now - 900, 70, reset], [now, 70, reset]]), null)
+  assert.equal(f([[now - 1800, 80, reset], [now - 900, 75, reset], [now, 70, reset]]), null)
+  assert.equal(f([[now - 1800, 40, reset], [now, 70, reset]]), null)
+  assert.equal(f([[now - 300, 40, reset], [now - 150, 55, reset], [now, 70, reset]]), null) // five minutes is too short to carry forward
+  assert.equal(f([[now - 1800, 40, reset], [now - 900, 70, reset], [now, 100, reset]]), null)
+  assert.equal(f(rising.map(([at, pct]) => [at, pct, now + 600])), null) // resets in ten minutes, before it would get there
+  assert.equal(f(rising.map(([at, pct]) => [at, pct, null])), null)
+  assert.equal(limitForecast(null, 'claude', GLOBEX, now * 1000, LIM), null)
 })

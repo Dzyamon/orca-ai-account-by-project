@@ -7,6 +7,46 @@ export type Usage = {
   pct: number | null
   resetsAt: number | null
   at: number | null
+  /** When it reaches its limit at the recent rate (ms), and in which window; null when there is nothing to say. */
+  limitAt: number | null
+  limitWindow: string | null
+}
+
+/** One usage window of one account, for the overview. A window that has reset reads 0%. */
+export type WindowUsage = {
+  window: string
+  pct: number
+  resetsAt: number | null
+  at: number
+  state: 'limited' | 'near' | 'ok'
+  hasReset: boolean
+}
+
+export type OverviewAccount = {
+  id: string
+  label: string
+  /** The account selected in Orca now. */
+  selected: boolean
+  windows: WindowUsage[]
+  limitAt: number | null
+  limitWindow: string | null
+}
+
+/** One account switch the plugin made. */
+export type Switch = {
+  at: number
+  provider: string
+  name: string
+  from: string | null
+  fromLabel: string | null
+  to: string
+  toLabel: string
+  where: string | null
+  label: string | null
+  why: string
+  choice: 'primary' | 'spare'
+  reason: string | null
+  dryRun: boolean
 }
 
 /** One provider in the focused project: the account chosen now and why. */
@@ -60,6 +100,10 @@ export type PanelState = {
   providers: ProviderInfo[]
   entries: Entry[]
   focus: { key: string; title: string; path: string | null; rows: FocusRow[] } | null
+  /** Every account of every provider on screen, with the usage Orca has read for it. */
+  overview: { provider: string; name: string; accounts: OverviewAccount[] }[]
+  /** The last ten switches, newest first. */
+  history: Switch[]
 }
 
 declare module 'orca' {

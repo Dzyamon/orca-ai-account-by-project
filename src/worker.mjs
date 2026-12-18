@@ -11,6 +11,8 @@ import { createSwitcher } from './switcher.mjs'
 
 const STATUS_ITEM = 'account'
 const UI_BACKUPS_KEPT = 20
+const HISTORY_FILE = 'ai-account-by-project-history.json'
+const HISTORY_KEPT = 10
 
 let switcher = null
 let disposables = []
@@ -51,6 +53,7 @@ export default function activate(orca) {
   const orcaCli = findOrcaCli(env)
   const pointer = env.ORCA_CLAUDE_PROFILE_POINTER || join(orcaDataDir, 'claude-profiles', 'selected-host')
   const readingsFile = join(orcaDataDir, 'orca-usage-readings.json')
+  const historyPath = join(dirname(configPath), HISTORY_FILE)
   const version = pluginVersion()
   const lastChoice = new Map() // `<provider>|<primary>` -> 'primary' | 'spare'
   const said = new Set()
@@ -120,6 +123,55 @@ export default function activate(orca) {
     }
   }
 
+  /** Orca's own usage readings; only ever read. */
+  function readReadings() {
+    try {
+      return JSON.parse(readFileSync(readingsFile, 'utf8'))
+    } catch {
+      return null
+    }
+  }
+
+  /** The last switches, newest first, from the file beside the mapping. */
+  function readHistory() {
+    try {
+      const switches = JSON.parse(readFileSync(historyPath, 'utf8'))?.switches
+      return Array.isArray(switches) ? switches : []
+    } catch {
+      return []
+    }
+  }
+
+  /** Adds one switch to the history file, one write at a time, and tells the panel. */
+  let historyTurn = Promise.resolve()
+  function recordSwitch(ev) {
+    historyTurn = historyTurn
+      .then(async () => {
+        const lists = await listsFor([ev.provider])
+        const entry = {
+          at: ev.at,
+          provider: ev.provider,
+          from: ev.from ?? null,
+          fromLabel: ev.from ? accountLabel(lists[ev.provider], ev.from) : null,
+          to: ev.to,
+          toLabel: accountLabel(lists[ev.provider], ev.to),
+          where: ev.where ?? null,
+          label: ev.label ?? null,
+          cause: ev.cause ?? null,
+          choice: ev.choice ?? null,
+          reason: ev.reason ?? null,
+          ...(dryRun ? { dryRun: true } : {})
+        }
+        mkdirSync(dirname(historyPath), { recursive: true })
+        const tmp = `${historyPath}.tmp-${process.pid}`
+        writeFileSync(tmp, JSON.stringify({ version: 1, switches: [entry, ...readHistory()].slice(0, HISTORY_KEPT) }, null, 2) + '\n')
+        renameSync(tmp, historyPath)
+        changed()
+      })
+      .catch((e) => logOnce(`switch history not saved: ${e?.message ?? e}`))
+    return historyTurn
+  }
+
   switcher = createSwitcher({
     orcaDataDir,
     userHome: homedir(),
@@ -134,13 +186,7 @@ export default function activate(orca) {
         return null
       }
     },
-    readReadings: () => {
-      try {
-        return JSON.parse(readFileSync(readingsFile, 'utf8'))
-      } catch {
-        return null
-      }
-    },
+    readReadings,
     readConfig: () => {
       try {
         const cfg = parseConfig(readFileSync(configPath, 'utf8'))
@@ -161,6 +207,9 @@ export default function activate(orca) {
     },
     onSync: (view) => {
       void afterSync(view)
+    },
+    onSwitch: (ev) => {
+      recordSwitch(ev)
     }
   })
   const sw = switcher
@@ -216,7 +265,10 @@ export default function activate(orca) {
         projects,
         view: await focusView(cur.cfg),
         notifyOnSwitch: await setting('notifyOnSwitch', true),
-        statusBar: await setting('statusBar', true)
+        statusBar: await setting('statusBar', true),
+        readings: readReadings(),
+        now: Date.now(),
+        history: readHistory()
       }),
       dryRun
     }

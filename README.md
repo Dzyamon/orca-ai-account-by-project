@@ -31,10 +31,19 @@ Every provider is optional per project. A provider nobody names is never touched
 
 ## In Orca
 
-- **Panel "AI account"** in the right sidebar: the focused project, the account in use for each
-  provider and why, how much of its limit is used and when it resets. Under it, a form to choose
-  the account and the spare for any Orca project or mapped folder, the two usage thresholds, and
-  a switch that pauses the plugin.
+- **Panel "AI account"** in the right sidebar:
+  - **Now:** the focused project, the account in use for each provider and why, how much of its
+    limit is used and when it resets.
+  - **Limit forecast:** while an account is in use, "At this rate it reaches its limit in 40m",
+    worked out from Orca's recent usage readings. Nothing is shown when the account is idle or
+    the limit window resets first.
+  - **All accounts:** every account of every provider with its usage bars and reset times.
+  - **Recent switches:** the last ten, each with the project, the time and the reason.
+  - **Accounts for a project:** a form to choose the account and the spare for any Orca project
+    or mapped folder.
+  - **Usage limits and alerts:** the two usage thresholds, and the notification and status bar
+    switches.
+  - A switch at the top pauses the plugin.
 - **Status bar item:** the account of the focused project, marked when the spare is in use.
   Clicking it syncs now.
 - **Notification:** when a project moves to its spare account, and when it is back on the main
@@ -93,6 +102,7 @@ write it by hand. It is read fresh on every event, so edits apply at once. See [
 - `"enabled": false` stops the plugin without uninstalling it. `followFocus` and `launchHook`
   turn each half off.
 - `limits` (optional): `{ "limitPercent": 100, "keepSparePercent": 90, "windows": ["session", "weekly"] }`.
+  `keepSparePercent` cannot be higher than `limitPercent`; a higher value is read as `limitPercent`.
 
 ### How the spare is chosen
 
@@ -128,6 +138,8 @@ node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
   is selected) and `orca-usage-readings.json` (how much of each account's limit is used).
 - Reads its own mapping file. The panel and the CLI also write it, each with a backup of the
   previous version (the panel keeps the last 20 in `ai-account-by-project-backups` beside it).
+- Writes `ai-account-by-project-history.json` beside the mapping: the last ten switches
+  (time, provider, the two accounts, project, reason). Nothing else is kept.
 - Reads the names and folders of your Orca projects, to list them in the panel.
 - It does not read credentials or tokens, does not use the network, and collects nothing.
 
@@ -139,19 +151,22 @@ node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
   Orca has no hook for chat launches; only terminal launches are set per launch.
 - The usage readings file and the Claude pointer file are Orca internals, not a public API. A
   future Orca release may change them. The plugin then falls back to the main account, or keeps
-  the current selection when there is no reading.
+  the current selection when there is no reading. The forecast and the usage bars then show
+  nothing.
+- The limit forecast carries the recent rate forward. It is an estimate, and it changes when your
+  pace changes.
 - Orca has its own account switching at a usage limit. It may move a session to any saved
   account; this plugin goes back to the project's own accounts the next time you focus it.
 - Remote (SSH) and WSL workspaces are left alone.
 - The panel sets accounts and spares. Per-agent `env`, `followFocus`, `launchHook` and the
   usage windows are set in the file.
-- Orca has no way for a plugin to open its own panel from the status bar, or to add a field to
-  Orca's "add project" dialog. A new project appears in the panel's Project list once Orca has it.
+- A click on the status bar item syncs; it does not open the panel. A plugin cannot add a field
+  to Orca's "add project" dialog: a new project appears in the panel's Project list once Orca has it.
 
 ## Uninstall
 
-`orca plugin uninstall dzyamon.ai-account-by-project`, then delete the mapping file if you no
-longer want it. The plugin leaves the last selected accounts as they are.
+`orca plugin uninstall dzyamon.ai-account-by-project`, then delete the mapping file and
+`ai-account-by-project-history.json` if you no longer want them. The plugin leaves the last selected accounts as they are.
 
 ## Development
 

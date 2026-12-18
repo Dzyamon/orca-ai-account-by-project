@@ -22,11 +22,12 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { Entry, FocusRow, PanelState, ProviderInfo, Usage } from './protocol'
+import type { Entry, FocusRow, OverviewAccount, PanelState, ProviderInfo, Switch as SwitchRow, Usage } from './protocol'
 
 const INHERIT = '__inherit'
 const NO_SPARE = '__none'
 const SYSTEM = 'system'
+const REFRESH_MS = 60_000
 
 /** What the worker last reported; null until it answers. */
 const state = atom<PanelState | null>(null)
@@ -61,9 +62,26 @@ const same = (a: string | null | undefined, b: string | null | undefined): boole
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('state.changed', () => void run(() => plugin.request('state.get'), true)))
   void run(() => plugin.request('state.get'))
+  // Usage goes on rising while the panel is open: read it again once a minute.
+  if (typeof setInterval === 'function') {
+    const timer = setInterval(() => void run(() => plugin.request('state.get'), true), REFRESH_MS)
+    ;(timer as { unref?: () => void }).unref?.()
+    ctx.subscriptions.push({ dispose: () => clearInterval(timer) })
+  }
 }
 
-function usageLine(what: string, label: string, usage: Usage | null) {
+/** "At this rate it reaches its limit in 40 minutes", when the recent readings say so. */
+function forecastLine(limitAt: number | null, limitPercent: number) {
+  if (limitAt === null) return null
+  return (
+    <Text tone="warning" size="xs">
+      {`At this rate it reaches ${limitPercent >= 100 ? 'its limit' : `${limitPercent}%`} `}
+      <RelativeTime at={limitAt} />
+    </Text>
+  )
+}
+
+function usageLine(what: string, label: string, usage: Usage | null, limitPercent: number) {
   if (!usage || usage.pct === null) {
     return (
       <Text muted size="xs">
@@ -74,13 +92,14 @@ function usageLine(what: string, label: string, usage: Usage | null) {
   const tone = usage.state === 'limited' ? 'danger' : usage.state === 'near' ? 'warning' : undefined
   return (
     <Stack gap="xs">
-      <Progress label={`${what} (${label}): ${usage.window ?? 'usage'} ${Math.round(usage.pct)}%`} value={Math.min(100, Math.max(0, usage.pct))} />
+      <Progress label={`${what} (${label}): ${usage.window ? windowName(usage.window).toLowerCase() : 'usage'} ${Math.round(usage.pct)}%`} value={Math.min(100, Math.max(0, usage.pct))} />
       {usage.resetsAt !== null ? (
         <Text muted={tone === undefined} tone={tone} size="xs">
           {usage.state === 'limited' ? 'At its limit. Resets ' : 'Resets '}
           <RelativeTime at={usage.resetsAt} />
         </Text>
       ) : null}
+      {usage.state === 'limited' ? null : forecastLine(usage.limitAt, limitPercent)}
     </Stack>
   )
 }
@@ -106,8 +125,8 @@ function focusRow(s: PanelState, r: FocusRow) {
           {choiceLine(r)}
         </Text>
       ) : null}
-      {usageLine('Main', r.primaryLabel, r.usage.primary)}
-      {r.spare && r.spareLabel ? usageLine('Spare', r.spareLabel, r.usage.spare) : null}
+      {usageLine('Main', r.primaryLabel, r.usage.primary, s.limits.limitPercent)}
+      {r.spare && r.spareLabel ? usageLine('Spare', r.spareLabel, r.usage.spare, s.limits.limitPercent) : null}
       {elsewhere ? (
         <Text tone="warning" size="xs">
           {`Orca has ${provider.currentLabel} selected now. New chats use that until the next sync.`}
@@ -139,6 +158,87 @@ function nowCard(s: PanelState, working: boolean) {
         </Row>
       </Stack>
     </Card>
+  )
+}
+
+const WINDOW_NAMES: Record<string, string> = { session: 'Session', weekly: 'Week' }
+const windowName = (w: string): string => WINDOW_NAMES[w] ?? w
+
+function overviewAccount(a: OverviewAccount, limitPercent: number) {
+  const resets = a.windows.filter((w) => w.resetsAt !== null || w.hasReset)
+  return (
+    <Stack gap="xs" key={a.id}>
+      <Row justify="between" align="center" gap="sm" wrap>
+        <Text weight="medium">{a.label}</Text>
+        {a.selected ? <Badge tone="success">In use</Badge> : null}
+      </Row>
+      {a.windows.length === 0 ? (
+        <Text muted size="xs">
+          No usage reading yet. Orca reads usage while an account is in use.
+        </Text>
+      ) : (
+        a.windows.map((w) => <Progress key={w.window} label={`${a.label}: ${windowName(w.window).toLowerCase()} ${Math.round(w.pct)}%`} value={Math.min(100, Math.max(0, w.pct))} />)
+      )}
+      {resets.map((w) =>
+        w.hasReset ? (
+          <Text muted size="xs" key={w.window}>
+            {`${windowName(w.window)} has reset since Orca last read it`}
+          </Text>
+        ) : (
+          <Text muted={w.state === 'ok'} tone={w.state === 'limited' ? 'danger' : w.state === 'near' ? 'warning' : undefined} size="xs" key={w.window}>
+            {`${windowName(w.window)} ${w.state === 'limited' ? 'is at its limit and resets ' : 'resets '}`}
+            <RelativeTime at={w.resetsAt ?? 0} />
+          </Text>
+        )
+      )}
+      {a.windows.some((w) => w.state === 'limited') ? null : forecastLine(a.limitAt, limitPercent)}
+    </Stack>
+  )
+}
+
+/** Every account with its usage, whichever project is in focus. */
+function overview(s: PanelState) {
+  const groups = s.overview ?? []
+  if (groups.length === 0) return null
+  const many = groups.length > 1
+  return (
+    <Collapsible title="All accounts" description="Usage of every account, as Orca last read it" defaultOpen>
+      <Stack gap="md">
+        {groups.map((g) => (
+          <Stack gap="sm" key={g.provider}>
+            {many ? <Heading level={3}>{g.name}</Heading> : null}
+            {g.accounts.map((a) => overviewAccount(a, s.limits.limitPercent))}
+          </Stack>
+        ))}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+function switchRow(h: SwitchRow) {
+  const where = h.label ?? h.where
+  return (
+    <Stack gap="xs" key={`${h.at}-${h.provider}`}>
+      <Text size="sm">{`${h.name}: ${h.fromLabel ?? 'none'} to ${h.toLabel}${h.choice === 'spare' ? ' (spare)' : ''}${h.dryRun ? ' (dry run)' : ''}`}</Text>
+      <Text muted size="xs">
+        <RelativeTime at={h.at} />
+        {`${where ? `, ${where}` : ''}, ${h.why}`}
+      </Text>
+      {h.reason ? (
+        <Text muted size="xs">
+          {h.reason}
+        </Text>
+      ) : null}
+    </Stack>
+  )
+}
+
+function history(s: PanelState) {
+  const rows = s.history ?? []
+  return (
+    <Collapsible title="Recent switches" description={rows.length === 0 ? 'None yet' : `The last ${rows.length === 1 ? 'one' : rows.length}`}>
+      <Stack gap="sm">{rows.length === 0 ? <Text muted size="xs">Nothing has been switched yet.</Text> : rows.map(switchRow)}</Stack>
+    </Collapsible>
   )
 }
 
@@ -245,6 +345,7 @@ export default function Panel() {
       ) : null}
       <Switch label="Switch accounts by project" checked={s.enabled} disabled={locked} onChange={(on) => run(() => plugin.request('enabled.set', { enabled: on }))} />
       {nowCard(s, working)}
+      {overview(s)}
       <Separator />
       <Heading level={3}>Accounts for a project</Heading>
       <Select label="Project" value={entry.key} options={s.entries.map((e) => ({ value: e.key, label: e.title }))} onChange={(v) => set(picked, v)} />
@@ -268,7 +369,10 @@ export default function Panel() {
           <Select
             label="Stay on the spare until the account is below"
             value={String(s.limits.keepSparePercent)}
-            options={percentOptions([50, 60, 70, 80, 90], s.limits.keepSparePercent)}
+            options={percentOptions(
+              [50, 60, 70, 80, 90].filter((v) => v <= s.limits.limitPercent),
+              s.limits.keepSparePercent
+            )}
             disabled={locked}
             onChange={(v) => run(() => plugin.request('limits.set', { keepSparePercent: Number(v) }))}
           />
@@ -276,6 +380,7 @@ export default function Panel() {
           <Switch label="Show the account in the status bar" checked={s.statusBar} disabled={working} onChange={(on) => run(() => plugin.request('setting.set', { key: 'statusBar', value: on }))} />
         </Stack>
       </Collapsible>
+      {history(s)}
       <Text muted size="xs">
         {`Mapping file: ${s.configPath}${s.version ? ` (plugin ${s.version})` : ''}. A chat keeps the account it started with.`}
       </Text>

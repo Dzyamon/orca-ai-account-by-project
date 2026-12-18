@@ -1,7 +1,7 @@
 // The panel requests, commands, status bar item and notifications of the real worker, mounted the
 // way Orca does (orca/testing). Dry run, on a copy of the fixture: no account and no real file changes.
 import assert from 'node:assert/strict'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,6 +14,7 @@ const FIXTURE = fileURLToPath(new URL('./fixture-orca-data/ai-account-by-project
 const data = mkdtempSync(join(tmpdir(), 'ai-account-test-'))
 const mapping = join(data, 'ai-account-by-project.json')
 const readings = join(data, 'orca-usage-readings.json')
+const historyFile = join(data, 'ai-account-by-project-history.json')
 mkdirSync(join(data, 'claude-profiles'), { recursive: true })
 writeFileSync(join(data, 'claude-profiles', 'selected-host'), join(data, 'claude-profiles', GLOBEX, 'home'))
 after(() => rmSync(data, { recursive: true, force: true }))
@@ -32,11 +33,12 @@ const PROJECTS = [
 ]
 const focusOn = (path) => ({ workspaceId: `abc::${path}`, branch: '', displayName: '', terminals: [] })
 
-/** A fresh mapping (the fixture, or `text`), no usage readings unless `usage` is given. */
+/** A fresh mapping (the fixture, or `text`), no switch history, no usage readings unless `usage` is given. */
 async function start({ focus = 'C:\\Projects\\side', text = null, usage = null, settings = {} } = {}) {
   if (text === null) copyFileSync(FIXTURE, mapping)
   else writeFileSync(mapping, text)
   writeFileSync(readings, JSON.stringify(usage ?? { version: 1, series: {} }))
+  rmSync(historyFile, { force: true })
   const host = mockHost({
     settings,
     results: { 'workspace.readContext': focus ? focusOn(focus) : null, 'project.list': { projects: PROJECTS, truncated: false } }
@@ -181,5 +183,82 @@ test('no mapping file yet: the first choice in the panel creates it', async () =
   const s = await worker.request('mapping.set', { path: null, provider: 'claude', account: 'system' })
   assert.equal(s.hasFile, true)
   assert.deepEqual(saved(), { enabled: true, followFocus: true, launchHook: true, default: { accounts: { claude: 'system' } }, rules: [] })
+  await worker.deactivate()
+})
+
+const switches = () => JSON.parse(readFileSync(historyFile, 'utf8')).switches
+
+test('switch history: each switch is kept beside the mapping, newest first, ten at most, and shown in the panel', async () => {
+  const worker = await start({ usage: limited(GLOBEX) })
+  assert.deepEqual((await worker.request('state.get')).history, [])
+  await worker.request('sync.now')
+  await until(() => existsSync(historyFile), 'the history file')
+  const [first] = switches()
+  assert.deepEqual(
+    [first.provider, first.from.toLowerCase(), first.to, first.where, first.cause, first.choice, first.dryRun],
+    ['claude', GLOBEX, SPARE, 'C:\\Projects\\side', 'sync now', 'spare', true]
+  )
+  assert.equal(typeof first.at, 'number')
+  assert.match(first.reason, /session 100%/)
+  let s = await worker.request('state.get')
+  assert.deepEqual(
+    [s.history.length, s.history[0].name, s.history[0].toLabel, s.history[0].why, s.history[0].choice, s.history[0].dryRun],
+    [1, 'Claude', 'account 22222222', 'Sync now', 'spare', true]
+  )
+  assert.ok(worker.posts.some((p) => p.event === 'state.changed'))
+  // Dry run selects nothing, so every sync counts as a switch again: the file stops at ten.
+  for (let i = 0; i < 11; i++) await worker.request('sync.now')
+  await until(() => switches().length === 10, 'ten switches')
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(switches().length, 10)
+  s = await worker.request('state.get')
+  assert.equal(s.history.length, 10)
+  assert.ok(s.history.every((h, i) => i === 0 || s.history[i - 1].at >= h.at))
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('switch history: a broken history file is read as empty and replaced by the next switch', async () => {
+  const worker = await start({ usage: limited(GLOBEX) })
+  writeFileSync(historyFile, '{ "switches": [')
+  assert.deepEqual((await worker.request('state.get')).history, [])
+  await worker.request('sync.now')
+  await until(() => readFileSync(historyFile, 'utf8').includes('"version": 1'), 'the rewritten history file')
+  assert.equal(switches().length, 1)
+  await worker.deactivate()
+})
+
+test('state.get: when the focused account reaches its limit at this rate', async () => {
+  const now = Math.floor(Date.now() / 1000)
+  const reset = now + 3 * 3600
+  const usage = {
+    version: 1,
+    series: {
+      [`local|claude|${GLOBEX}|session`]: { points: [[now - 1800, 40, reset], [now - 900, 55, reset], [now - 60, 69, reset]] },
+      [`local|claude|${GLOBEX}|weekly`]: { points: [[now - 600, 21, now + 4 * 86400]] }
+    }
+  }
+  const worker = await start({ usage })
+  const s = await worker.request('state.get')
+  const main = s.focus.rows[0].usage.primary
+  assert.deepEqual([main.state, main.pct, main.limitWindow], ['ok', 69, 'session'])
+  assert.ok(Math.abs(main.limitAt - (now + 1800) * 1000) < 90_000, String(main.limitAt))
+  assert.equal(s.focus.rows[0].usage.spare.limitAt, null)
+  // A dry run lists no accounts, so the list of all accounts is empty here (mapping.test.mjs covers it filled).
+  assert.deepEqual(s.overview, [])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('limits.set: "stay on the spare until below" cannot be saved above "move to the spare at"', async () => {
+  const worker = await start()
+  await worker.request('limits.set', { limitPercent: 80, keepSparePercent: 70 })
+  const before = readFileSync(mapping, 'utf8')
+  await assert.rejects(worker.request('limits.set', { keepSparePercent: 95 }), (e) => e.code === 'invalid_params' && /cannot be higher than/.test(e.message))
+  assert.equal(readFileSync(mapping, 'utf8'), before)
+  // Lowering the limit under the saved value takes that value down with it.
+  const s = await worker.request('limits.set', { limitPercent: 60 })
+  assert.deepEqual(s.limits, { limitPercent: 60, keepSparePercent: 60 })
+  assert.deepEqual(saved().limits, { limitPercent: 60, keepSparePercent: 60 })
   await worker.deactivate()
 })

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { parseConfig } from '../src/core.mjs'
-import { accountLabel, buildPanelState, focusRows, plainReason, setEnabled, setEntry, setLimits, statusLine } from '../src/mapping.mjs'
+import { accountLabel, accountsOverview, buildPanelState, focusRows, historyRows, plainReason, setEnabled, setEntry, setLimits, statusLine } from '../src/mapping.mjs'
 
 const ACME = '33333333-3333-4333-8333-333333333333'
 const GLOBEX = '11111111-1111-4111-8111-111111111111'
@@ -99,7 +99,7 @@ test('focusRows and statusLine: the account in use, a warning while it is the sp
   const rows = focusRows(view('spare'), lists)
   assert.equal(rows[0].accountLabel, 'two@example.com')
   assert.equal(rows[0].reason, 'main account limited: session 100%')
-  assert.deepEqual(rows[0].usage.spare, { state: 'unknown', window: null, pct: null, resetsAt: null, at: null })
+  assert.deepEqual(rows[0].usage.spare, { state: 'unknown', window: null, pct: null, resetsAt: null, at: null, limitAt: null, limitWindow: null })
   const line = statusLine({ enabled: true, error: null, rows, where: 'C:\\Projects\\globex\\app' })
   assert.deepEqual([line.text, line.tone], ['Claude: two@example.com (spare)', 'warning'])
   assert.match(line.tooltip, /^C:\\Projects\\globex\\app\nClaude: two@example\.com \(main account limited/)
@@ -113,7 +113,7 @@ test('focusRows and statusLine: the account in use, a warning while it is the sp
 
 test('buildPanelState: default, Orca projects, then other mapped folders; what each inherits', () => {
   const s = buildPanelState({
-    version: '0.4.0',
+    version: '0.5.0',
     configPath: 'C:\\cfg.json',
     hasFile: true,
     raw: raw(),
@@ -154,3 +154,101 @@ test('buildPanelState: no file and a broken file still give the panel something 
   assert.equal(bad.error, 'Unexpected token')
   assert.deepEqual(bad.providers.filter((p) => p.shown).map((p) => p.id), ['claude'])
 })
+
+test('setLimits: "stay on the spare" cannot go above "move to the spare"; a lower limit takes it down', () => {
+  const base = setEntry(null, { path: null, provider: 'claude', account: 'system' })
+  assert.throws(() => setLimits(base, { limitPercent: 80, keepSparePercent: 95 }), /Stay on the spare until below 95% cannot be higher than move to the spare at 80%/)
+  const at80 = setLimits(base, { limitPercent: 80 })
+  assert.deepEqual(at80.limits, { limitPercent: 80, keepSparePercent: 80 })
+  assert.throws(() => setLimits(at80, { keepSparePercent: 90 }), /cannot be higher/)
+  assert.deepEqual(setLimits(at80, { keepSparePercent: 60 }).limits, { limitPercent: 80, keepSparePercent: 60 })
+  // A saved value comes down with the limit; one already under it is left alone.
+  assert.deepEqual(setLimits(setLimits(base, { limitPercent: 100, keepSparePercent: 90 }), { limitPercent: 85 }).limits, { limitPercent: 85, keepSparePercent: 85 })
+  assert.deepEqual(setLimits(setLimits(base, { limitPercent: 100, keepSparePercent: 70 }), { limitPercent: 85 }).limits, { limitPercent: 85, keepSparePercent: 70 })
+  assert.deepEqual(setLimits(base, { limitPercent: 95, keepSparePercent: 95 }).limits, { limitPercent: 95, keepSparePercent: 95 })
+})
+
+const SEC = 1_800_000_000
+const NOW = SEC * 1000
+const points = (series) => ({ version: 1, series: Object.fromEntries(Object.entries(series).map(([k, p]) => [k, { points: p }])) })
+const readings = points({
+  [`local|claude|${GLOBEX}|session`]: [[SEC - 1800, 40, SEC + 7200], [SEC - 900, 55, SEC + 7200], [SEC, 70, SEC + 7200]],
+  [`local|claude|${GLOBEX}|weekly`]: [[SEC - 60, 30, SEC + 90 * 3600]],
+  [`local|claude|${SPARE}|session`]: [[SEC - 7200, 100, SEC - 60]]
+})
+const provider = (over = {}) => ({ id: 'claude', name: 'Claude', shown: true, hasSystem: true, current: GLOBEX, accounts: [{ id: GLOBEX, label: 'One' }, { id: SPARE, label: 'two@example.com' }, { id: ACME, label: 'Three' }], ...over })
+
+test('accountsOverview: every account with its windows, the one in use, a forecast; System default only when it matters', () => {
+  const [claude, ...rest] = accountsOverview({ providers: [provider(), provider({ id: 'codex', name: 'Codex', shown: false }), provider({ id: 'opencode', name: 'OpenCode', hasSystem: false, current: null, accounts: [] })], readings, now: NOW })
+  assert.deepEqual(rest, []) // a provider that is not shown, and one with no accounts
+  assert.deepEqual([claude.provider, claude.name], ['claude', 'Claude'])
+  assert.deepEqual(claude.accounts.map((a) => [a.label, a.selected, a.windows.map((w) => `${w.window} ${w.pct} ${w.state}`), a.limitWindow]), [
+    ['One', true, ['session 70 ok', 'weekly 30 ok'], 'session'],
+    ['two@example.com', false, ['session 0 ok'], null],
+    ['Three', false, [], null]
+  ])
+  assert.equal(claude.accounts[0].limitAt, NOW + 1800e3)
+  assert.equal(claude.accounts[1].windows[0].hasReset, true)
+  // System default: listed first when it is the selected account, or when Orca has readings for it.
+  const selected = accountsOverview({ providers: [provider({ current: 'system' })], readings, now: NOW })[0].accounts
+  assert.deepEqual([selected[0].id, selected[0].label, selected[0].selected, selected.length], ['system', 'System default', true, 4])
+  const read = accountsOverview({ providers: [provider()], readings: points({ 'local|claude|default|session': [[SEC - 60, 12, SEC + 3600]] }), now: NOW })[0].accounts
+  assert.deepEqual([read[0].id, read[0].selected, read[0].windows[0].pct], ['system', false, 12])
+  // No readings at all: the accounts are still listed.
+  assert.deepEqual(accountsOverview({ providers: [provider()], readings: null, now: NOW })[0].accounts.map((a) => a.windows.length), [0, 0, 0])
+})
+
+test('historyRows: newest first, at most ten, in plain words; malformed rows are dropped', () => {
+  const rows = historyRows([
+    { at: 1000, provider: 'claude', from: ACME, fromLabel: 'Three', to: GLOBEX, toLabel: 'One', where: 'C:\\Projects\\globex', label: 'Globex Main', cause: 'focus', choice: 'primary', reason: null },
+    { at: 3000, provider: 'claude', from: GLOBEX, fromLabel: 'One', to: SPARE, toLabel: 'two@example.com', where: 'C:\\Projects\\globex', label: 'Globex Main', cause: 'sync now', choice: 'spare', reason: 'primary limited: session 100%', dryRun: true },
+    { at: 2000, provider: 'codex', to: 'cx-1', cause: 'something new' },
+    { at: 'yesterday', provider: 'claude', to: GLOBEX },
+    { at: 4000, provider: 'claude' },
+    null
+  ])
+  assert.deepEqual(rows.map((r) => r.at), [3000, 2000, 1000])
+  assert.deepEqual([rows[0].name, rows[0].fromLabel, rows[0].toLabel, rows[0].why, rows[0].choice, rows[0].reason, rows[0].dryRun], ['Claude', 'One', 'two@example.com', 'Sync now', 'spare', 'main account limited: session 100%', true])
+  assert.deepEqual([rows[1].name, rows[1].fromLabel, rows[1].toLabel, rows[1].why, rows[1].choice, rows[1].reason, rows[1].dryRun], ['Codex', null, 'account cx-1', 'something new', 'primary', null, false])
+  assert.deepEqual([rows[2].why, rows[2].label], ['project in focus', 'Globex Main'])
+  const many = Array.from({ length: 14 }, (_, i) => ({ at: i + 1, provider: 'claude', to: GLOBEX }))
+  assert.deepEqual(historyRows(many).map((r) => r.at), [14, 13, 12, 11, 10, 9, 8, 7, 6, 5])
+  assert.deepEqual(historyRows(null), [])
+  assert.deepEqual(historyRows({ switches: [] }), [])
+})
+
+test('buildPanelState: the accounts overview, the forecast of the focused account and the recent switches', () => {
+  const sw = createView()
+  const s = buildPanelState({
+    version: '0.5.0',
+    configPath: 'C:\\cfg.json',
+    hasFile: true,
+    raw: raw(),
+    cfg: parseConfig(text),
+    error: null,
+    lists,
+    current: { claude: GLOBEX },
+    view: sw,
+    readings,
+    now: NOW,
+    history: [{ at: NOW - 5000, provider: 'claude', from: ACME, fromLabel: 'Three', to: GLOBEX, toLabel: 'One', cause: 'focus' }]
+  })
+  assert.deepEqual(s.limits, { limitPercent: 100, keepSparePercent: 90 })
+  assert.deepEqual(s.overview.map((g) => [g.provider, g.accounts.map((a) => a.label)]), [['claude', ['One', 'two@example.com', 'Three']]])
+  assert.equal(s.overview[0].accounts[0].selected, true)
+  assert.deepEqual([s.focus.rows[0].usage.primary.limitAt, s.focus.rows[0].usage.primary.limitWindow], [NOW + 1800e3, 'session'])
+  assert.deepEqual([s.focus.rows[0].usage.spare.limitAt, s.focus.rows[0].usage.spare.limitWindow], [null, null])
+  assert.deepEqual(s.history.map((h) => [h.fromLabel, h.toLabel, h.why]), [['Three', 'One', 'project in focus']])
+  const none = buildPanelState({ version: null, configPath: 'C:\\cfg.json', hasFile: false, raw: null, cfg: null, error: null })
+  assert.deepEqual([none.overview, none.history], [[], []])
+})
+
+/** What the switcher's inspect gives for the globex folder with the readings above. */
+function createView() {
+  const v = view('primary')
+  v.results[0].usage = {
+    primary: { state: 'ok', window: 'session', pct: 70, resetsAt: NOW + 7200e3, at: NOW, forecast: { window: 'session', limitAt: NOW + 1800e3 } },
+    spare: { state: 'ok', window: 'session', pct: 0, resetsAt: null, at: NOW - 7200e3, forecast: null }
+  }
+  return v
+}
