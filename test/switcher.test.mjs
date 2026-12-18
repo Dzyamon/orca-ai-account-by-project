@@ -6,7 +6,7 @@ import { createSwitcher } from '../src/switcher.mjs'
 
 const ACME = '33333333-3333-4333-8333-333333333333'
 const GLOBEX = '11111111-1111-4111-8111-111111111111'
-const STD = '22222222-2222-4222-8222-222222222222'
+const SPARE = '22222222-2222-4222-8222-222222222222'
 const DATA = 'C:\\Users\\user\\AppData\\Roaming\\orca'
 const home = (id) => `${DATA}\\claude-profiles\\${id}\\home`
 const ACME_WS = 'aaaa0001::C:\\Projects\\acme::workspace:0001'
@@ -26,7 +26,7 @@ const multi = parseConfig(
   })
 )
 
-function fake({ claude = home(GLOBEX), others = {}, focus = null, cfg = config, readings = null, now = Date.now() } = {}) {
+function fake({ claude = home(GLOBEX), others = {}, focus = null, cfg = config, readings = null, now = Date.now(), onSync = undefined } = {}) {
   const state = { claude, active: { codex: 'system', opencode: 'system', devin: 'system', antigravity: null, ...others }, selects: [], lists: 0 }
   const timers = []
   const sw = createSwitcher({
@@ -38,7 +38,7 @@ function fake({ claude = home(GLOBEX), others = {}, focus = null, cfg = config, 
     readClaudePointer: () => state.claude,
     listAccounts: async (p) => {
       state.lists++
-      return { active: state.active[p], accounts: p === 'codex' ? [{ id: 'cx-acme', home: 'C:\\codex-homes\\xia' }] : [] }
+      return { active: state.active[p], accounts: p === 'codex' ? [{ id: 'cx-acme', home: 'C:\\codex-homes\\client' }] : [] }
     },
     selectAccount: async (p, id) => {
       state.selects.push(`${p}=${id}`)
@@ -47,6 +47,7 @@ function fake({ claude = home(GLOBEX), others = {}, focus = null, cfg = config, 
     },
     homeExists: () => true,
     log: () => {},
+    onSync,
     host: {
       call: async (method) => {
         if (method === 'workspace.readContext') return focus ? { workspaceId: focus, branch: '', displayName: '', terminals: [] } : null
@@ -126,7 +127,7 @@ test('launch: a Claude System default target switches to system, then follows fo
 
 test('launch: Codex gets CODEX_HOME (managed home, or ~/.codex for system)', async () => {
   const { sw } = fake({ cfg: multi })
-  assert.equal((await sw.onLaunch(launch('codex', ACME_WS), next)).env.CODEX_HOME, 'C:\\codex-homes\\xia')
+  assert.equal((await sw.onLaunch(launch('codex', ACME_WS), next)).env.CODEX_HOME, 'C:\\codex-homes\\client')
   assert.equal((await sw.onLaunch(launch('codex', GLOBEX_WS), next)).env.CODEX_HOME, 'C:\\Users\\user\\.codex')
 })
 
@@ -156,7 +157,7 @@ const usageOf = (id, pct, resetsAtMs, readAtMs = NOW - 60000) => ({ version: 1, 
 const merge = (...rs) => ({ version: 1, series: Object.assign({}, ...rs.map((r) => r.series)) })
 
 test('spare: primary ok -> Globex Main, even when the spare was selected', async () => {
-  const { sw, state, flush } = fake({ claude: home(STD), now: NOW, readings: usageOf(GLOBEX, 6, NOW + 3600e3) })
+  const { sw, state, flush } = fake({ claude: home(SPARE), now: NOW, readings: usageOf(GLOBEX, 6, NOW + 3600e3) })
   focusOn(sw, GLOBEX_WS)
   await flush()
   assert.deepEqual(state.selects, [`claude=${GLOBEX}`])
@@ -170,19 +171,19 @@ test('spare: primary limited -> Globex Spare, and focus does not flip it back', 
   await flush()
   focusOn(sw, GLOBEX_WS)
   await flush()
-  assert.deepEqual(state.selects, [`claude=${STD}`])
-  assert.equal(state.claude, home(STD))
+  assert.deepEqual(state.selects, [`claude=${SPARE}`])
+  assert.equal(state.claude, home(SPARE))
 })
 
 test('spare: primary window reset -> back to Globex Main', async () => {
-  const { sw, state, flush } = fake({ claude: home(STD), now: NOW + 3601e3, readings: usageOf(GLOBEX, 100, NOW + 3600e3) })
+  const { sw, state, flush } = fake({ claude: home(SPARE), now: NOW + 3601e3, readings: usageOf(GLOBEX, 100, NOW + 3600e3) })
   focusOn(sw, GLOBEX_WS)
   await flush()
   assert.deepEqual(state.selects, [`claude=${GLOBEX}`])
 })
 
 test('spare: no usage signal -> keep whichever of primary/spare is selected', async () => {
-  for (const [current, selects] of [[STD, []], [GLOBEX, []], [ACME, [`claude=${GLOBEX}`]]]) {
+  for (const [current, selects] of [[SPARE, []], [GLOBEX, []], [ACME, [`claude=${GLOBEX}`]]]) {
     const { sw, state, flush } = fake({ claude: home(current), now: NOW, readings: null })
     focusOn(sw, GLOBEX_WS)
     await flush()
@@ -193,13 +194,13 @@ test('spare: no usage signal -> keep whichever of primary/spare is selected', as
 test('spare: terminal launch in globex while the primary is limited gets the spare home', async () => {
   const { sw, state } = fake({ claude: home(GLOBEX), now: NOW, readings: usageOf(GLOBEX, 100, NOW + 3600e3) })
   const e = await sw.onLaunch(launch('claude', GLOBEX_WS), next)
-  assert.equal(e.env.CLAUDE_CONFIG_DIR, home(STD))
+  assert.equal(e.env.CLAUDE_CONFIG_DIR, home(SPARE))
   assert.deepEqual(state.selects, [])
 })
 
 test('spare: Acme has no spare and stays on Acme even when limited', async () => {
   const readings = merge(usageOf(ACME, 100, NOW + 3600e3), usageOf(GLOBEX, 100, NOW + 3600e3))
-  const { sw, state, flush } = fake({ claude: home(STD), now: NOW, readings })
+  const { sw, state, flush } = fake({ claude: home(SPARE), now: NOW, readings })
   focusOn(sw, ACME_WS)
   await flush()
   assert.deepEqual(state.selects, [`claude=${ACME}`])
@@ -231,4 +232,28 @@ test('launch: a slow account lookup does not hold the launch; per-agent env stil
   const e = await pending
   assert.equal(e.env.FOO, 'bar')
   assert.ok(logs.some((l) => /not ready/.test(l)))
+})
+
+test('inspect: what a sync would choose, with usage, and nothing is selected', async () => {
+  const { sw, state } = fake({ claude: home(ACME), readings: usageOf(GLOBEX, 100, NOW + 3_600_000), now: NOW })
+  const view = await sw.inspect(GLOBEX_WS)
+  assert.equal(view.workspacePath, 'C:\\Projects\\globex')
+  const [r] = view.results
+  assert.deepEqual([r.provider, r.choice, r.account, r.primary, r.spare], ['claude', 'spare', SPARE, GLOBEX, SPARE])
+  assert.equal(r.usage.primary.state, 'limited')
+  assert.deepEqual(state.selects, [])
+  assert.equal(await sw.inspect('nonsense'), null)
+})
+
+test('syncToWorkspace: says what it switched and what was selected before, and reports it once', async () => {
+  const seen = []
+  const { sw, state } = fake({ claude: home(ACME), onSync: (view, why) => seen.push([why, view.results.map((r) => [r.account, r.switched, r.was, r.failed])]) })
+  const view = await sw.syncToWorkspace(GLOBEX_WS, 'test')
+  assert.deepEqual(state.selects, [`claude=${GLOBEX}`])
+  assert.deepEqual([view.results[0].switched, view.results[0].was, view.results[0].failed], [true, ACME, false])
+  await sw.syncToWorkspace(GLOBEX_WS, 'again')
+  assert.deepEqual(seen, [
+    ['test', [[GLOBEX, true, ACME, false]]],
+    ['again', [[GLOBEX, false, GLOBEX, false]]]
+  ])
 })

@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "ai-account-by-project",
   "name": "AI account by project",
-  "version": "0.3.2",
-  "description": "Picks the account of every Orca agent provider (Claude, Codex, OpenCode, Devin, Antigravity) and per-agent env such as GEMINI_CLI_HOME from the project folder (mapping in ai-account-by-project.json in Orca's data folder).",
+  "version": "0.4.0",
+  "description": "Picks the account of every Orca agent provider (Claude, Codex, OpenCode, Devin, Antigravity) and per-agent env such as GEMINI_CLI_HOME from the project folder, with an optional spare account for when the main one is at its usage limit. Panel, status bar item and a mapping file in Orca's data folder.",
   "engines": {
     "orca": ">=1.4.313"
   },
@@ -14,9 +14,57 @@
   "capabilities": [
     {
       "kind": "workspace:read"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
     }
   ],
   "contributes": {
+    "panels": [
+      {
+        "id": "accounts",
+        "title": "AI account",
+        "icon": "agent",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "sync",
+        "title": "Sync account now"
+      },
+      {
+        "id": "toggle",
+        "title": "Pause or resume switching"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "account",
+        "text": "AI account",
+        "command": "sync"
+      }
+    ],
+    "settings": [
+      {
+        "key": "notifyOnSwitch",
+        "title": "Tell me when a usage limit changes the account",
+        "type": "boolean",
+        "default": true,
+        "description": "Shows a notification when a project moves to its spare account, or back to its main one."
+      },
+      {
+        "key": "statusBar",
+        "title": "Show the account in the status bar",
+        "type": "boolean",
+        "default": true,
+        "description": "Shows the account of the focused project in the status bar."
+      }
+    ],
     "events": [
       {
         "on": "workspace.changed"

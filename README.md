@@ -29,6 +29,18 @@ right one when you focus a project and when an agent starts in a terminal.
 
 Every provider is optional per project. A provider nobody names is never touched.
 
+## In Orca
+
+- **Panel "AI account"** in the right sidebar: the focused project, the account in use for each
+  provider and why, how much of its limit is used and when it resets. Under it, a form to choose
+  the account and the spare for any Orca project or mapped folder, the two usage thresholds, and
+  a switch that pauses the plugin.
+- **Status bar item:** the account of the focused project, marked when the spare is in use.
+  Clicking it syncs now.
+- **Notification:** when a project moves to its spare account, and when it is back on the main
+  one. It can be turned off in the panel or in the plugin's settings.
+- **Commands:** *Sync account now* and *Pause or resume switching*.
+
 ## Install
 
 In Orca: **Settings → Plugins**, add the community marketplace, find *AI account by project*.
@@ -38,7 +50,9 @@ Or from a terminal:
 orca plugin install Dzyamon/orca-ai-account-by-project
 ```
 
-Orca shows the access the plugin gets (full access: it runs its own code) and asks you to approve.
+Orca shows the access the plugin gets and asks you to approve: it runs its own code with full
+access, reads your projects and workspaces, keeps its own two settings, and shows desktop
+notifications.
 
 ## Set up the mapping
 
@@ -50,8 +64,8 @@ The mapping is your own file, `ai-account-by-project.json`, in Orca's data folde
 | macOS | `~/Library/Application Support/orca/ai-account-by-project.json` |
 | Linux | `~/.config/orca/ai-account-by-project.json` |
 
-The plugin does nothing until this file exists. It is read fresh on every event, so edits apply
-at once. See [`config.example.json`](config.example.json):
+The plugin does nothing until this file exists. The panel creates it with your first choice, or
+write it by hand. It is read fresh on every event, so edits apply at once. See [`config.example.json`](config.example.json):
 
 ```json
 {
@@ -112,7 +126,9 @@ node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
 - Runs the `orca` CLI: `orca account list` and `orca account select`.
 - Reads two files in Orca's data folder: `claude-profiles/selected-host` (which Claude account
   is selected) and `orca-usage-readings.json` (how much of each account's limit is used).
-- Reads its own mapping file. The CLI also writes it, with a backup of the previous version.
+- Reads its own mapping file. The panel and the CLI also write it, each with a backup of the
+  previous version (the panel keeps the last 20 in `ai-account-by-project-backups` beside it).
+- Reads the names and folders of your Orca projects, to list them in the panel.
 - It does not read credentials or tokens, does not use the network, and collects nothing.
 
 ## Limits
@@ -127,6 +143,10 @@ node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
 - Orca has its own account switching at a usage limit. It may move a session to any saved
   account; this plugin goes back to the project's own accounts the next time you focus it.
 - Remote (SSH) and WSL workspaces are left alone.
+- The panel sets accounts and spares. Per-agent `env`, `followFocus`, `launchHook` and the
+  usage windows are set in the file.
+- Orca has no way for a plugin to open its own panel from the status bar, or to add a field to
+  Orca's "add project" dialog. A new project appears in the panel's Project list once Orca has it.
 
 ## Uninstall
 
@@ -137,7 +157,9 @@ longer want it. The plugin leaves the last selected accounts as they are.
 
 ```sh
 orca plugin validate .
-orca plugin test .
+orca plugin test .     # the resolver, the switcher, mapping edits, the panel, the worker
+orca plugin check .    # renders the panel in its sample scenarios
+orca plugin types .    # editor types for src/panel.tsx
 ```
 
 MIT licence.

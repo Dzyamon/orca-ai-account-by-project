@@ -5,7 +5,7 @@ import { accountFromPointer, chooseAccount, defaultConfigPath, findAccount, limi
 
 const ACME = '33333333-3333-4333-8333-333333333333'
 const GLOBEX = '11111111-1111-4111-8111-111111111111'
-const STD = '22222222-2222-4222-8222-222222222222'
+const SPARE = '22222222-2222-4222-8222-222222222222'
 const config = parseConfig(readFileSync(new URL('./fixture-orca-data/ai-account-by-project.json', import.meta.url), 'utf8'))
 const claudeOf = (p, extra = {}) => resolveTargets(config, { workspacePath: p, ...extra }).accounts.claude
 
@@ -110,8 +110,8 @@ test('agent ids map to providers', () => {
 })
 
 test('spares: Globex and the default have Globex Spare, Acme has none', () => {
-  assert.equal(claudeOf('C:\\Projects\\globex\\app').spare, STD)
-  assert.equal(claudeOf('C:\\Users\\user').spare, STD)
+  assert.equal(claudeOf('C:\\Projects\\globex\\app').spare, SPARE)
+  assert.equal(claudeOf('C:\\Users\\user').spare, SPARE)
   assert.equal(claudeOf('C:\\Projects\\acme\\repo').spare, null)
 })
 
@@ -140,7 +140,7 @@ test('limitStatus: from the last reading of each window; a passed reset counts a
   assert.deepEqual([s.state, s.window, s.pct, s.resetsAt], ['limited', 'session', 100, (now + H) * 1000])
   assert.equal(limitStatus(r, 'claude', ACME, now * 1000, LIM).state, 'ok')
   assert.equal(limitStatus(r, 'claude', 'system', now * 1000, LIM).state, 'near')
-  assert.equal(limitStatus(r, 'claude', STD, now * 1000, LIM).state, 'unknown')
+  assert.equal(limitStatus(r, 'claude', SPARE, now * 1000, LIM).state, 'unknown')
   assert.equal(limitStatus(null, 'claude', GLOBEX, now * 1000, LIM).state, 'unknown')
 })
 
@@ -150,18 +150,18 @@ test('chooseAccount: primary ok, primary limited, reset, no signal, near, both l
   const limited = { state: 'limited', window: 'session', pct: 100, resetsAt: now + H * 1000 }
   const near = { state: 'near', window: 'session', pct: 95, resetsAt: now + H * 1000 }
   const unknown = { state: 'unknown' }
-  const c = (primaryStatus, current, spareStatus = unknown) => chooseAccount({ primary: GLOBEX, spare: STD, current, primaryStatus, spareStatus, now }).account
-  assert.equal(c(ok, STD), GLOBEX)
-  assert.equal(c(limited, GLOBEX), STD)
-  assert.equal(c(limited, STD), STD)
-  assert.equal(c(near, STD), STD)
+  const c = (primaryStatus, current, spareStatus = unknown) => chooseAccount({ primary: GLOBEX, spare: SPARE, current, primaryStatus, spareStatus, now }).account
+  assert.equal(c(ok, SPARE), GLOBEX)
+  assert.equal(c(limited, GLOBEX), SPARE)
+  assert.equal(c(limited, SPARE), SPARE)
+  assert.equal(c(near, SPARE), SPARE)
   assert.equal(c(near, GLOBEX), GLOBEX)
-  assert.equal(c(unknown, STD), STD)
+  assert.equal(c(unknown, SPARE), SPARE)
   assert.equal(c(unknown, GLOBEX), GLOBEX)
   assert.equal(c(unknown, ACME), GLOBEX)
-  assert.equal(c(limited, STD, { ...limited, resetsAt: now + 9 * H * 1000 }), GLOBEX)
-  assert.equal(c(limited, GLOBEX, { ...limited, resetsAt: now + H * 100 }), STD)
-  assert.equal(chooseAccount({ primary: ACME, spare: null, current: STD, primaryStatus: limited }).account, ACME)
+  assert.equal(c(limited, SPARE, { ...limited, resetsAt: now + 9 * H * 1000 }), GLOBEX)
+  assert.equal(c(limited, GLOBEX, { ...limited, resetsAt: now + H * 100 }), SPARE)
+  assert.equal(chooseAccount({ primary: ACME, spare: null, current: SPARE, primaryStatus: limited }).account, ACME)
 })
 
 test('the mapping file lives in Orca\'s data folder', () => {

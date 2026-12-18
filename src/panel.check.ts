@@ -1,0 +1,13 @@
+// `orca plugin check` renders the panel once per scenario. Each scenario answers `state.get`
+// itself, so a check never reads the mapping file or the accounts of the machine it runs on.
+import { defineCheck } from 'orca/testing'
+import { emptyState, onSpareState, sampleState } from './samples'
+
+export default defineCheck({
+  mapped: { requests: { 'state.get': sampleState } },
+  onSpare: { requests: { 'state.get': onSpareState } },
+  noMapping: { requests: { 'state.get': emptyState } },
+  paused: { requests: { 'state.get': { ...sampleState, enabled: false } } },
+  brokenFile: { requests: { 'state.get': { ...sampleState, error: 'rules[0].path must be an absolute path' } } },
+  light: { theme: 'light', requests: { 'state.get': onSpareState } }
+})

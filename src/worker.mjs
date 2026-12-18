@@ -1,13 +1,19 @@
-// Orca plugin entry: wires the switcher to Orca's events, hooks and the `orca` CLI.
+// Orca plugin entry: wires the switcher to Orca's events, hooks, panel, status bar and the `orca` CLI.
 import { execFile } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
-import { defaultConfigPath, parseConfig, readAccountList } from './core.mjs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { CONFIG_FILE, PROVIDERS, defaultConfigPath, parseConfig, readAccountList } from './core.mjs'
+import { EMPTY_MAPPING, PROVIDER_NAMES, accountLabel, buildPanelState, focusRows, plainReason, setEnabled, setEntry, setLimits, statusLine } from './mapping.mjs'
 import { orcaCli as findOrcaCli, orcaDataDir as findOrcaDataDir } from './paths.mjs'
 import { createSwitcher } from './switcher.mjs'
 
+const STATUS_ITEM = 'account'
+const UI_BACKUPS_KEPT = 20
+
 let switcher = null
+let disposables = []
 
 function runOrca(cli, args) {
   return new Promise((resolve, reject) => {
@@ -22,6 +28,21 @@ function runOrca(cli, args) {
   })
 }
 
+/** An error the panel receives with its code (see Orca's host error codes). */
+function fail(code, message) {
+  return Object.assign(new Error(message), { code })
+}
+
+function pluginVersion() {
+  try {
+    return JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'orca-plugin.json'), 'utf8')).version ?? null
+  } catch {
+    return null
+  }
+}
+
+const stamp = () => new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
+
 export default function activate(orca) {
   const env = process.env
   const dryRun = env.ORCA_PROFILE_SWITCH_DRY_RUN === '1'
@@ -30,7 +51,74 @@ export default function activate(orca) {
   const orcaCli = findOrcaCli(env)
   const pointer = env.ORCA_CLAUDE_PROFILE_POINTER || join(orcaDataDir, 'claude-profiles', 'selected-host')
   const readingsFile = join(orcaDataDir, 'orca-usage-readings.json')
+  const version = pluginVersion()
+  const lastChoice = new Map() // `<provider>|<primary>` -> 'primary' | 'spare'
+  const said = new Set()
   let lastConfigError = null
+
+  const logOnce = (msg) => {
+    if (said.has(msg)) return
+    said.add(msg)
+    orca.log(msg)
+  }
+
+  /** The mapping file as it is: { hasFile, raw, cfg, error }. `cfg` is null when it cannot be used. */
+  function readMapping() {
+    let text
+    try {
+      text = readFileSync(configPath, 'utf8')
+    } catch (e) {
+      if (e?.code === 'ENOENT') return { hasFile: false, raw: null, cfg: null, error: null }
+      return { hasFile: true, raw: null, cfg: null, error: String(e?.message ?? e) }
+    }
+    try {
+      return { hasFile: true, raw: JSON.parse(text), cfg: parseConfig(text), error: null }
+    } catch (e) {
+      return { hasFile: true, raw: null, cfg: null, error: String(e?.message ?? e) }
+    }
+  }
+
+  /** Keeps the old file beside the mapping, then replaces the mapping in one step. */
+  function writeMapping(next) {
+    const dir = dirname(configPath)
+    mkdirSync(dir, { recursive: true })
+    if (existsSync(configPath)) {
+      const backups = join(dir, 'ai-account-by-project-backups')
+      const prefix = `${CONFIG_FILE}.ui-bak-`
+      try {
+        mkdirSync(backups, { recursive: true })
+        copyFileSync(configPath, join(backups, `${prefix}${stamp()}`))
+        const old = readdirSync(backups).filter((n) => n.startsWith(prefix)).sort()
+        for (const name of old.slice(0, Math.max(0, old.length - UI_BACKUPS_KEPT))) unlinkSync(join(backups, name))
+      } catch (e) {
+        throw fail('action_failed', `could not back up the mapping file, nothing changed: ${e?.message ?? e}`)
+      }
+    }
+    const tmp = `${configPath}.tmp-${process.pid}`
+    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n')
+    renameSync(tmp, configPath)
+  }
+
+  function editMapping(change) {
+    const cur = readMapping()
+    if (cur.error) throw fail('conflict', `The mapping file has an error. Fix it in ${configPath} first: ${cur.error}`)
+    let next
+    try {
+      next = change(cur.raw ?? EMPTY_MAPPING)
+    } catch (e) {
+      throw fail('invalid_params', String(e?.message ?? e))
+    }
+    writeMapping(next)
+  }
+
+  async function setting(key, fallback) {
+    try {
+      const v = await orca.settings?.get(key)
+      return v === undefined || v === null ? fallback : v
+    } catch {
+      return fallback
+    }
+  }
 
   switcher = createSwitcher({
     orcaDataDir,
@@ -70,15 +158,223 @@ export default function activate(orca) {
     selectAccount: async (provider, id) => {
       if (dryRun) return orca.log(`[dry run] would run: orca account select --agent ${provider} --account ${id}`)
       await runOrca(orcaCli, ['account', 'select', '--agent', provider, '--account', id])
+    },
+    onSync: (view) => {
+      void afterSync(view)
     }
   })
+  const sw = switcher
 
-  orca.events.on('workspace.changed', (payload) => switcher.onWorkspaceChanged(payload))
-  orca.hooks.on('agent.launch.before', (event, next) => switcher.onLaunch(event, next))
-  orca.log(`ai-account-by-project active (config ${configPath}${dryRun ? ', dry run' : ''})`)
+  async function listsFor(providers, fresh = false) {
+    const lists = {}
+    await Promise.all(
+      providers.map(async (p) => {
+        try {
+          lists[p] = await sw.accounts(p, fresh)
+        } catch (e) {
+          lists[p] = { active: null, accounts: [], error: String(e?.message ?? e).slice(0, 200) }
+        }
+      })
+    )
+    return lists
+  }
+
+  /** The focused workspace's mapping and choices; null without a focus, a mapping, or a local folder. */
+  async function focusView(cfg) {
+    if (!cfg) return null
+    try {
+      const ctx = await orca.host.call('workspace.readContext', {})
+      return ctx?.workspaceId ? await sw.inspect(ctx.workspaceId, cfg) : null
+    } catch (e) {
+      logOnce(`focused workspace not readable: ${e?.message ?? e}`)
+      return null
+    }
+  }
+
+  async function panelState({ fresh = false } = {}) {
+    const cur = readMapping()
+    const lists = await listsFor(PROVIDERS, fresh)
+    const current = {}
+    await Promise.all(
+      PROVIDERS.map(async (p) => {
+        current[p] = await sw.current(p).catch(() => null)
+      })
+    )
+    let projects = []
+    try {
+      projects = (await orca.host.call('project.list', {}))?.projects ?? []
+    } catch (e) {
+      logOnce(`project list not readable: ${e?.message ?? e}`)
+    }
+    return {
+      ...buildPanelState({
+        version,
+        configPath,
+        ...cur,
+        lists,
+        current,
+        projects,
+        view: await focusView(cur.cfg),
+        notifyOnSwitch: await setting('notifyOnSwitch', true),
+        statusBar: await setting('statusBar', true)
+      }),
+      dryRun
+    }
+  }
+
+  /** Status bar item for the focused workspace. `view` is passed after a sync, else looked up. */
+  let statusTurn = 0
+  async function refreshStatus(view) {
+    // Calls overlap (start-up, a sync, a panel edit): only the newest one may draw.
+    const turn = ++statusTurn
+    try {
+      const cur = readMapping()
+      const enabled = cur.cfg ? cur.cfg.enabled : cur.raw?.enabled !== false
+      const v = view !== undefined ? view : enabled ? await focusView(cur.cfg) : null
+      const lists = await listsFor((v?.results ?? []).map((r) => r.provider))
+      const line = statusLine({ enabled, error: cur.error, rows: focusRows(v, lists), where: v ? (v.workspacePath ?? v.projectPath) : null })
+      const visible = (await setting('statusBar', true)) !== false
+      if (turn !== statusTurn) return
+      await orca.host.call('statusBar.update', { id: STATUS_ITEM, text: line.text, tone: line.tone, tooltip: line.tooltip, visible })
+    } catch (e) {
+      logOnce(`status bar not updated: ${e?.message ?? e}`)
+    }
+  }
+
+  function changed() {
+    try {
+      orca.panels.post('state.changed', {})
+    } catch (e) {
+      logOnce(`panel not told about a change: ${e?.message ?? e}`)
+    }
+  }
+
+  /** Tells the person when a usage limit moves a project to its spare account, or back. */
+  async function notifyLimitMoves(view) {
+    const moves = []
+    for (const r of view.results) {
+      if (!r.spare || r.failed) continue
+      const key = `${r.provider}|${String(r.primary).toLowerCase()}`
+      const before = lastChoice.get(key)
+      lastChoice.set(key, r.choice)
+      if (before === undefined ? r.choice === 'spare' && r.switched : before !== r.choice) moves.push(r)
+    }
+    if (moves.length === 0 || (await setting('notifyOnSwitch', true)) === false) return
+    const lists = await listsFor(moves.map((r) => r.provider))
+    for (const r of moves) {
+      const name = PROVIDER_NAMES[r.provider] ?? r.provider
+      try {
+        await orca.host.call('notifications.show', {
+          title: r.choice === 'spare' ? `${name}: using the spare account` : `${name}: back on the main account`,
+          body: `${accountLabel(lists[r.provider], r.account)} for ${r.label}: ${plainReason(r.reason)}`.slice(0, 400)
+        })
+      } catch (e) {
+        logOnce(`notification not shown: ${e?.message ?? e}`)
+      }
+    }
+  }
+
+  async function afterSync(view) {
+    await refreshStatus(view)
+    changed()
+    await notifyLimitMoves(view).catch((e) => logOnce(`notification failed: ${e?.message ?? e}`))
+  }
+
+  /** After the mapping or a setting changed: apply it to the focused workspace and redraw. */
+  async function apply(why) {
+    const view = await sw.syncToFocus(why).catch((e) => (orca.log(`sync failed: ${e?.message ?? e}`), null))
+    // A sync that found a target has already redrawn (afterSync); cover the cases where it found none.
+    if (!view) {
+      await refreshStatus()
+      changed()
+    }
+    return view
+  }
+
+  const str = (v, name) => {
+    if (typeof v !== 'string' || v.trim() === '') throw fail('invalid_params', `${name}: text is required`)
+    return v.trim()
+  }
+  const optional = (v, name) => (v === null || v === undefined ? v : str(v, name))
+
+  const handlers = {
+    'state.get': (input) => panelState({ fresh: input?.fresh === true }),
+    'mapping.set': async (input) => {
+      const path = input?.path === null || input?.path === undefined ? null : str(input.path, 'path')
+      editMapping((raw) => setEntry(raw, { path, label: optional(input?.label, 'label') ?? undefined, provider: str(input?.provider, 'provider'), account: optional(input?.account, 'account'), spare: optional(input?.spare, 'spare') }))
+      await apply('mapping changed')
+      return panelState()
+    },
+    'limits.set': async (input) => {
+      editMapping((raw) => setLimits(raw, { limitPercent: input?.limitPercent, keepSparePercent: input?.keepSparePercent }))
+      await apply('limits changed')
+      return panelState()
+    },
+    'enabled.set': async (input) => {
+      if (typeof input?.enabled !== 'boolean') throw fail('invalid_params', 'enabled: true or false')
+      editMapping((raw) => setEnabled(raw, input.enabled))
+      await apply(input.enabled ? 'switched on' : 'switched off')
+      return panelState()
+    },
+    'setting.set': async (input) => {
+      const key = str(input?.key, 'key')
+      if (!['notifyOnSwitch', 'statusBar'].includes(key) || typeof input?.value !== 'boolean') throw fail('invalid_params', 'setting: notifyOnSwitch or statusBar, true or false')
+      await orca.settings.set(key, input.value)
+      await refreshStatus()
+      return panelState()
+    },
+    'sync.now': async () => {
+      await apply('sync now')
+      return panelState({ fresh: true })
+    }
+  }
+  for (const [name, handler] of Object.entries(handlers)) disposables.push(orca.panels.handle(name, handler))
+
+  disposables.push(
+    orca.commands.register('sync', async () => {
+      const cur = readMapping()
+      if (cur.error) return `The mapping file has an error: ${cur.error}`
+      if (!cur.hasFile) return `No mapping yet. Open the "AI account" panel, or create ${configPath}.`
+      if (!cur.cfg.enabled) return 'Switching accounts by project is off.'
+      const view = await apply('sync now')
+      if (!view) return 'No local project in focus.'
+      if (view.results.length === 0) return `No account is mapped for ${view.workspacePath ?? view.projectPath}.`
+      const lists = await listsFor(view.results.map((r) => r.provider))
+      return focusRows(view, lists)
+        .map((r, i) => `${r.name}: ${r.accountLabel}${r.spare ? ` (${r.reason})` : ''}${view.results[i].switched ? ', switched now' : ''}`)
+        .join('\n')
+    }),
+    orca.commands.register('toggle', async () => {
+      const cur = readMapping()
+      if (cur.error) return `The mapping file has an error: ${cur.error}`
+      const on = !(cur.cfg ? cur.cfg.enabled : true)
+      editMapping((raw) => setEnabled(raw, on))
+      await apply(on ? 'switched on' : 'switched off')
+      return on ? 'Switching accounts by project is on.' : 'Switching accounts by project is off.'
+    })
+  )
+
+  disposables.push(orca.events.on('workspace.changed', (payload) => sw.onWorkspaceChanged(payload)))
+  disposables.push(orca.hooks.on('agent.launch.before', (event, next) => sw.onLaunch(event, next)))
+  try {
+    const off = orca.settings?.onDidChange?.(() => void refreshStatus().then(changed))
+    if (off) disposables.push(off)
+  } catch (e) {
+    logOnce(`settings changes not followed: ${e?.message ?? e}`)
+  }
+  void refreshStatus()
+  orca.log(`ai-account-by-project ${version ?? ''} active (config ${configPath}${dryRun ? ', dry run' : ''})`)
 }
 
 export function deactivate() {
   switcher?.dispose()
   switcher = null
+  for (const d of disposables) {
+    try {
+      d?.dispose?.()
+    } catch {
+      // already gone
+    }
+  }
+  disposables = []
 }

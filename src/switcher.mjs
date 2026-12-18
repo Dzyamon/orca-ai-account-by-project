@@ -17,6 +17,7 @@ const LIST_CACHE_MS = 60000
  *   orcaDataDir, userHome: string; codexHome?: string (Codex's own default home)
  *   host: { call(method, params?) }         Orca host API
  *   log(msg), setTimeout, clearTimeout
+ *   onSync?(view, why)                      after each sync: what was chosen and what was switched
  * }
  */
 export function createSwitcher(deps) {
@@ -42,12 +43,12 @@ export function createSwitcher(deps) {
     return list
   }
 
-  async function currentAccount(provider) {
+  async function currentAccount(provider, fresh = true) {
     if (provider === 'claude') {
       const text = deps.readClaudePointer()
       if (text !== null) return accountFromPointer(text)
     }
-    return (await accountList(provider, true)).active
+    return (await accountList(provider, fresh)).active
   }
 
   async function workspacePaths(workspaceId) {
@@ -82,10 +83,8 @@ export function createSwitcher(deps) {
     return { ...resolveTargets(cfg, paths), ...paths }
   }
 
-  /** Primary or spare for one provider, from Orca's usage readings (see core.chooseAccount). */
-  async function decide(cfg, provider, a) {
-    if (!a.spare) return { account: a.account, choice: 'primary', reason: 'no spare' }
-    const current = await currentAccount(provider).catch(() => null)
+  /** Usage of a provider's accounts from Orca's readings, read once per call. */
+  function usageReader(cfg, provider) {
     let readings = null
     try {
       readings = deps.readReadings ? deps.readReadings() : null
@@ -93,38 +92,82 @@ export function createSwitcher(deps) {
       readings = null
     }
     const t = now()
-    const status = (id) => (readings ? limitStatus(readings, provider, id, t, cfg.limits) : { state: 'unknown' })
+    return { t, status: (id) => (readings ? limitStatus(readings, provider, id, t, cfg.limits) : { state: 'unknown' }) }
+  }
+
+  /** Primary or spare for one provider, from Orca's usage readings (see core.chooseAccount). */
+  async function decide(cfg, provider, a) {
+    if (!a.spare) return { account: a.account, choice: 'primary', reason: 'no spare' }
+    const current = await currentAccount(provider).catch(() => null)
+    const { t, status } = usageReader(cfg, provider)
     return chooseAccount({ primary: a.account, spare: a.spare, current, primaryStatus: status(a.account), spareStatus: status(a.spare), now: t })
   }
 
-  /** Switch one provider's global account, one switch at a time, skipping no-ops. */
+  /**
+   * Switch one provider's global account, one switch at a time, skipping no-ops.
+   * Resolves { switched, was }.
+   */
   function ensureSelected(provider, account, why) {
     const run = chain.then(async () => {
       const was = await currentAccount(provider)
-      if (was !== null && sameAccount(was, account)) return false
+      if (was !== null && sameAccount(was, account)) return { switched: false, was }
       deps.log(`${provider}: select ${account} (was ${was ?? 'none'}): ${why}`)
       await deps.selectAccount(provider, account)
       lists.delete(provider)
-      return true
+      return { switched: true, was }
     })
     chain = run.catch((e) => deps.log(`${provider}: select ${account} failed: ${e?.message ?? e}`))
     return run
   }
 
-  async function syncToWorkspace(workspaceId, why) {
-    const cfg = config()
+  /**
+   * What a workspace maps to and which account each provider would get now. Switches nothing.
+   * `cfg` lets a caller look even while switching is off. Returns the target plus
+   * results: [{ provider, account, choice, reason, primary, spare, label, via, usage }].
+   */
+  async function inspect(workspaceId, cfg = config()) {
     if (!cfg) return null
     const t = await targetFor(cfg, workspaceId)
     if (!t) return null
-    const where = t.workspacePath ?? t.projectPath
-    await Promise.all(
+    const results = await Promise.all(
       Object.entries(t.accounts).map(async ([provider, a]) => {
         const d = await decide(cfg, provider, a)
-        const which = a.spare ? ` ${d.choice}: ${d.reason}` : ''
-        return ensureSelected(provider, d.account, `${why} ${where} -> ${a.label} (${a.via})${which}`).catch(() => {})
+        const { status } = usageReader(cfg, provider)
+        return {
+          provider,
+          account: d.account,
+          choice: d.choice,
+          reason: d.reason,
+          primary: a.account,
+          spare: a.spare,
+          label: a.label,
+          via: a.via,
+          usage: { primary: status(a.account), spare: a.spare ? status(a.spare) : null }
+        }
       })
     )
-    return t
+    return { ...t, results }
+  }
+
+  async function syncToWorkspace(workspaceId, why) {
+    const view = await inspect(workspaceId)
+    if (!view) return null
+    const where = view.workspacePath ?? view.projectPath
+    await Promise.all(
+      view.results.map(async (r) => {
+        const which = r.spare ? ` ${r.choice}: ${r.reason}` : ''
+        const done = await ensureSelected(r.provider, r.account, `${why} ${where} -> ${r.label} (${r.via})${which}`).catch(() => null)
+        r.switched = done?.switched === true
+        r.was = done?.was ?? null
+        r.failed = done === null
+      })
+    )
+    try {
+      deps.onSync?.(view, why)
+    } catch (e) {
+      deps.log(`after sync: ${e?.message ?? e}`)
+    }
+    return view
   }
 
   async function syncToFocus(why) {
@@ -218,5 +261,19 @@ export function createSwitcher(deps) {
     if (resyncTimer) clearT(resyncTimer)
   }
 
-  return { onWorkspaceChanged, onLaunch, syncToFocus, syncToWorkspace, targetFor, decide, dispose, idle: () => chain }
+  return {
+    onWorkspaceChanged,
+    onLaunch,
+    syncToFocus,
+    syncToWorkspace,
+    inspect,
+    targetFor,
+    decide,
+    /** Orca's accounts for a provider (cached for a minute unless `fresh`). */
+    accounts: (provider, fresh = false) => accountList(provider, fresh),
+    /** The account selected in Orca now. */
+    current: (provider, fresh = false) => currentAccount(provider, fresh),
+    dispose,
+    idle: () => chain
+  }
 }

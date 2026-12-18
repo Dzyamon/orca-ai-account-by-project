@@ -1,0 +1,204 @@
+// Edits to the mapping file's JSON and the data the panel and the status bar show. Pure: no I/O.
+import { PROVIDERS, SYSTEM, isUnder, normalizePath, parseConfig, resolveTargets, sameAccount } from './core.mjs'
+
+export const EMPTY_MAPPING = { enabled: true, followFocus: true, launchHook: true, default: {}, rules: [] }
+export const PROVIDER_NAMES = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', devin: 'Devin', antigravity: 'Antigravity' }
+export const DEFAULT_KEY = 'default'
+
+const clone = (v) => JSON.parse(JSON.stringify(v))
+const lastSegment = (p) => String(p).split(/[\\/]/).filter(Boolean).pop() ?? String(p)
+
+/** The v0.1 `account` form becomes `accounts.claude`; a spare goes with its primary; no empty maps. */
+function tidy(entry) {
+  if (typeof entry.account === 'string') entry.accounts = { claude: entry.account, ...(entry.accounts ?? {}) }
+  delete entry.account
+  for (const p of Object.keys(entry.spares ?? {})) if (!entry.accounts?.[p]) delete entry.spares[p]
+  if (entry.spares && Object.keys(entry.spares).length === 0) delete entry.spares
+  if (entry.accounts && Object.keys(entry.accounts).length === 0) delete entry.accounts
+}
+
+/**
+ * Sets one provider's account and/or spare for a folder (`path`) or for `default` (`path: null`).
+ * `account: null` removes the provider from that entry (it then inherits), `spare: null` removes
+ * the spare, `undefined` leaves the value alone. Returns a new object; throws what parseConfig
+ * throws when the result would not be a valid mapping.
+ */
+export function setEntry(raw, { path = null, label, provider, account, spare }) {
+  if (!PROVIDERS.includes(provider)) throw new Error(`unknown provider "${provider}" (known: ${PROVIDERS.join(', ')})`)
+  const next = clone(raw ?? EMPTY_MAPPING)
+  next.rules = Array.isArray(next.rules) ? next.rules : []
+  let entry
+  if (path === null) {
+    if (!next.default || typeof next.default !== 'object') next.default = {}
+    entry = next.default
+  } else {
+    if (typeof path !== 'string' || path.trim() === '') throw new Error('a folder path is required')
+    entry = next.rules.find((r) => r && normalizePath(r.path) === normalizePath(path))
+    if (!entry) next.rules.push((entry = { path, label: label ?? lastSegment(path) }))
+  }
+  tidy(entry)
+  if (account === null) {
+    if (entry.accounts) delete entry.accounts[provider]
+    if (entry.spares) delete entry.spares[provider]
+  } else if (account !== undefined) {
+    entry.accounts = { ...(entry.accounts ?? {}), [provider]: String(account) }
+    if (entry.spares?.[provider] && sameAccount(entry.spares[provider], String(account))) delete entry.spares[provider]
+  }
+  if (spare === null) {
+    if (entry.spares) delete entry.spares[provider]
+  } else if (spare !== undefined) {
+    if (!entry.accounts?.[provider]) throw new Error(`${PROVIDER_NAMES[provider]}: choose an account before its spare`)
+    entry.spares = { ...(entry.spares ?? {}), [provider]: String(spare) }
+  }
+  tidy(entry)
+  // A folder that names nothing any more is no longer a rule.
+  if (path !== null && !entry.accounts && !entry.env) next.rules = next.rules.filter((r) => r !== entry)
+  parseConfig(JSON.stringify(next))
+  return next
+}
+
+export function setLimits(raw, { limitPercent, keepSparePercent }) {
+  const next = clone(raw ?? EMPTY_MAPPING)
+  next.limits = next.limits && typeof next.limits === 'object' ? next.limits : {}
+  if (limitPercent !== undefined) next.limits.limitPercent = limitPercent
+  if (keepSparePercent !== undefined) next.limits.keepSparePercent = keepSparePercent
+  parseConfig(JSON.stringify(next))
+  return next
+}
+
+export function setEnabled(raw, enabled) {
+  const next = clone(raw ?? EMPTY_MAPPING)
+  next.enabled = enabled !== false
+  parseConfig(JSON.stringify(next))
+  return next
+}
+
+/** What to call an account on screen: its Orca label, else its email, else the start of its id. */
+export function accountLabel(list, id) {
+  if (id === null || id === undefined) return 'none'
+  if (sameAccount(id, SYSTEM)) return 'System default'
+  const a = (list?.accounts ?? []).find((x) => sameAccount(x.id, id))
+  return a?.label ?? a?.email ?? `account ${String(id).slice(0, 8)}`
+}
+
+/** The switcher's reason in the words the panel and the README use. */
+export const plainReason = (reason) => String(reason ?? '').replace(/\bprimary\b/g, 'main account')
+
+const usage = (u) => ({ state: u?.state ?? 'unknown', window: u?.window ?? null, pct: u?.pct ?? null, resetsAt: u?.resetsAt ?? null, at: u?.at ?? null })
+
+/** One line per provider for the focused workspace, from switcher.inspect(). */
+export function focusRows(view, lists = {}) {
+  return (view?.results ?? []).map((r) => ({
+    provider: r.provider,
+    name: PROVIDER_NAMES[r.provider] ?? r.provider,
+    account: r.account,
+    accountLabel: accountLabel(lists[r.provider], r.account),
+    choice: r.choice,
+    reason: plainReason(r.reason),
+    from: r.label,
+    primary: r.primary,
+    primaryLabel: accountLabel(lists[r.provider], r.primary),
+    spare: r.spare ?? null,
+    spareLabel: r.spare ? accountLabel(lists[r.provider], r.spare) : null,
+    usage: { primary: usage(r.usage?.primary), spare: r.spare ? usage(r.usage?.spare) : null }
+  }))
+}
+
+/** Status bar item: text, tone and tooltip for the focused workspace. */
+export function statusLine({ enabled, error, rows, where }) {
+  if (error) return { text: 'AI account: mapping error', tone: 'danger', tooltip: error }
+  if (!enabled) return { text: 'AI account: off', tone: 'neutral', tooltip: 'Switching accounts by project is off.' }
+  if (!rows || rows.length === 0) return { text: 'AI account: not set', tone: 'neutral', tooltip: where ? `No account is mapped for ${where}.` : 'No project in focus.' }
+  const first = rows[0]
+  const more = rows.length > 1 ? ` +${rows.length - 1}` : ''
+  const onSpare = rows.some((r) => r.choice === 'spare')
+  const lines = rows.map((r) => `${r.name}: ${r.accountLabel}${r.spare ? ` (${r.reason})` : ''}`)
+  return {
+    text: `${first.name}: ${first.accountLabel}${first.choice === 'spare' ? ' (spare)' : ''}${more}`,
+    tone: onSpare ? 'warning' : 'neutral',
+    tooltip: [where, ...lines].filter(Boolean).join('\n')
+  }
+}
+
+/**
+ * Everything the panel shows.
+ * raw / cfg / error: the mapping file as read (cfg null when it is invalid); lists: per provider
+ * { active, accounts, error? }; current: per provider the account selected in Orca now;
+ * projects: Orca's project.list rows; view: switcher.inspect() of the focused workspace.
+ */
+export function buildPanelState({ version, configPath, hasFile, raw, cfg, error, lists = {}, current = {}, projects = [], view = null, notifyOnSwitch = true, statusBar = true }) {
+  const source = raw ?? EMPTY_MAPPING
+  const rules = Array.isArray(source.rules) ? source.rules.filter((r) => r && typeof r.path === 'string') : []
+  const own = (e) => {
+    const copy = clone(e ?? {})
+    tidy(copy)
+    return { accounts: copy.accounts ?? {}, spares: copy.spares ?? {} }
+  }
+  const inherited = (path, mine) => {
+    if (!cfg || path === null) return {}
+    const t = resolveTargets(cfg, { workspacePath: path })
+    const out = {}
+    for (const [p, a] of Object.entries(t.accounts)) {
+      if (!mine[p]) out[p] = { account: a.account, label: accountLabel(lists[p], a.account), spare: a.spare ?? null, spareLabel: a.spare ? accountLabel(lists[p], a.spare) : null, from: a.label }
+    }
+    return out
+  }
+  const entries = [{ key: DEFAULT_KEY, path: null, title: 'Default (every other folder)', kind: 'default', ...own(source.default), inherited: {} }]
+  const seen = new Set()
+  for (const p of projects) {
+    if (!p || typeof p.path !== 'string' || (p.hostId && p.hostId !== 'local')) continue
+    const key = normalizePath(p.path)
+    if (!key || seen.has(key)) continue
+    const rule = rules.find((r) => normalizePath(r.path) === key)
+    if (p.hidden && !rule) continue
+    seen.add(key)
+    const mine = own(rule)
+    entries.push({ key, path: p.path, title: p.name ?? lastSegment(p.path), kind: 'project', ...mine, inherited: inherited(p.path, mine.accounts) })
+  }
+  for (const r of rules) {
+    const key = normalizePath(r.path)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    const mine = own(r)
+    entries.push({ key, path: r.path, title: `${r.label ?? lastSegment(r.path)} (folder)`, kind: 'rule', ...mine, inherited: inherited(r.path, mine.accounts) })
+  }
+
+  const mapped = new Set()
+  for (const e of entries) for (const p of Object.keys(e.accounts)) mapped.add(p)
+  const providers = PROVIDERS.map((id) => {
+    const list = lists[id] ?? { active: null, accounts: [] }
+    return {
+      id,
+      name: PROVIDER_NAMES[id],
+      // Claude always; another provider once Orca manages an account for it or the mapping names it.
+      shown: id === 'claude' || list.accounts.length > 0 || mapped.has(id),
+      hasSystem: id !== 'antigravity',
+      accounts: list.accounts.map((a) => ({ id: a.id, label: a.label ?? a.email ?? a.id })),
+      current: current[id] ?? null,
+      currentLabel: accountLabel(list, current[id] ?? null),
+      error: list.error ?? null
+    }
+  })
+
+  let focus = null
+  if (view) {
+    const where = view.workspacePath ?? view.projectPath ?? null
+    const holds = (e) => e.path !== null && (isUnder(view.workspacePath ?? '', e.path) || isUnder(view.projectPath ?? '', e.path))
+    const best = entries.filter(holds).sort((a, b) => b.key.length - a.key.length)[0]
+    focus = { key: best?.key ?? DEFAULT_KEY, title: best?.title ?? lastSegment(where ?? ''), path: where, rows: focusRows(view, lists) }
+  }
+  const limits = cfg?.limits ?? { limitPercent: 100, keepSparePercent: 90 }
+  return {
+    version,
+    configPath,
+    hasFile: hasFile === true,
+    error: error ?? null,
+    enabled: cfg ? cfg.enabled : source.enabled !== false,
+    notifyOnSwitch: notifyOnSwitch !== false,
+    statusBar: statusBar !== false,
+    limits: { limitPercent: limits.limitPercent, keepSparePercent: limits.keepSparePercent },
+    providers,
+    entries,
+    focus
+  }
+}

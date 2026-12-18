@@ -1,0 +1,185 @@
+// The panel requests, commands, status bar item and notifications of the real worker, mounted the
+// way Orca does (orca/testing). Dry run, on a copy of the fixture: no account and no real file changes.
+import assert from 'node:assert/strict'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { after, test } from 'node:test'
+
+const ACME = '33333333-3333-4333-8333-333333333333'
+const GLOBEX = '11111111-1111-4111-8111-111111111111'
+const SPARE = '22222222-2222-4222-8222-222222222222'
+const FIXTURE = fileURLToPath(new URL('./fixture-orca-data/ai-account-by-project.json', import.meta.url))
+const data = mkdtempSync(join(tmpdir(), 'ai-account-test-'))
+const mapping = join(data, 'ai-account-by-project.json')
+const readings = join(data, 'orca-usage-readings.json')
+mkdirSync(join(data, 'claude-profiles'), { recursive: true })
+writeFileSync(join(data, 'claude-profiles', 'selected-host'), join(data, 'claude-profiles', GLOBEX, 'home'))
+after(() => rmSync(data, { recursive: true, force: true }))
+
+process.env.ORCA_PROFILE_SWITCH_DRY_RUN = '1'
+delete process.env.ORCA_PROFILE_SWITCH_CONFIG
+delete process.env.ORCA_CLAUDE_PROFILE_POINTER
+process.env.ORCA_USER_DATA_PATH = data
+
+const { mountWorker, mockHost } = await import('orca/testing')
+const main = await import('../src/worker.mjs')
+
+const PROJECTS = [
+  { id: 'p1', name: 'web', kind: 'folder', hostId: 'local', path: 'C:\\Projects\\globex' },
+  { id: 'p2', name: 'side', kind: 'folder', hostId: 'local', path: 'C:\\Projects\\side' }
+]
+const focusOn = (path) => ({ workspaceId: `abc::${path}`, branch: '', displayName: '', terminals: [] })
+
+/** A fresh mapping (the fixture, or `text`), no usage readings unless `usage` is given. */
+async function start({ focus = 'C:\\Projects\\side', text = null, usage = null, settings = {} } = {}) {
+  if (text === null) copyFileSync(FIXTURE, mapping)
+  else writeFileSync(mapping, text)
+  writeFileSync(readings, JSON.stringify(usage ?? { version: 1, series: {} }))
+  const host = mockHost({
+    settings,
+    results: { 'workspace.readContext': focus ? focusOn(focus) : null, 'project.list': { projects: PROJECTS, truncated: false } }
+  })
+  return mountWorker(main, { host })
+}
+const saved = () => JSON.parse(readFileSync(mapping, 'utf8'))
+const lastStatus = (worker) => worker.host.callsOf('statusBar.update').at(-1)
+async function until(check, what) {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  assert.fail(`timed out waiting for ${what}`)
+}
+const limited = (id) => {
+  const now = Math.floor(Date.now() / 1000)
+  return { version: 1, series: { [`local|claude|${id}|session`]: { points: [[now - 60, 100, now + 3600]] } } }
+}
+
+test('state.get: default, Orca projects and mapped folders; the focused project; a status bar item', async () => {
+  const worker = await start()
+  const s = await worker.request('state.get')
+  assert.deepEqual(s.entries.map((e) => e.title), ['Default (every other folder)', 'web', 'side', 'Acme (folder)'])
+  assert.deepEqual([s.enabled, s.dryRun, s.hasFile, s.error, s.version !== null], [true, true, true, null, true])
+  assert.deepEqual([s.notifyOnSwitch, s.statusBar], [true, true])
+  assert.equal(s.focus.title, 'side')
+  assert.equal(s.focus.rows[0].primary, GLOBEX)
+  assert.equal(s.focus.rows[0].spare, SPARE)
+  assert.equal(s.providers[0].current.toLowerCase(), GLOBEX)
+  await until(() => lastStatus(worker), 'the status bar item')
+  assert.deepEqual([lastStatus(worker).id, lastStatus(worker).visible], ['account', true])
+  assert.match(lastStatus(worker).text, /^Claude: account 11111111$/)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('mapping.set: writes the rule, keeps a backup, applies it to the focused project, tells the panel', async () => {
+  const worker = await start()
+  const s = await worker.request('mapping.set', { path: 'C:\\Projects\\side', label: 'side', provider: 'claude', account: ACME })
+  assert.deepEqual(saved().rules.at(-1), { path: 'C:\\Projects\\side', label: 'side', accounts: { claude: ACME } })
+  assert.deepEqual(s.entries[2].accounts, { claude: ACME })
+  assert.equal(s.focus.rows[0].account, ACME)
+  assert.ok(worker.logs.some((l) => l.includes(`[dry run] would run: orca account select --agent claude --account ${ACME}`)), worker.logs.join('\n'))
+  assert.ok(worker.posts.some((p) => p.event === 'state.changed'))
+  const backups = readdirSync(join(data, 'ai-account-by-project-backups'))
+  assert.ok(backups.some((n) => n.startsWith('ai-account-by-project.json.ui-bak-')), backups.join())
+  // Back to inheriting: the rule is gone again.
+  const back = await worker.request('mapping.set', { path: 'C:\\Projects\\side', provider: 'claude', account: null })
+  assert.equal(saved().rules.length, 2)
+  assert.equal(back.entries[2].inherited.claude.account, GLOBEX)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('mapping.set: a bad edit is refused with its reason and the file stays as it was', async () => {
+  const worker = await start()
+  const before = readFileSync(mapping, 'utf8')
+  await assert.rejects(worker.request('mapping.set', { path: 'C:\\Projects\\side', provider: 'claude', spare: SPARE }), (e) => e.code === 'invalid_params' && /choose an account before its spare/.test(e.message))
+  await assert.rejects(worker.request('mapping.set', { path: null, provider: 'gemini', account: 'x' }), (e) => e.code === 'invalid_params')
+  await assert.rejects(worker.request('limits.set', { limitPercent: 500 }), (e) => e.code === 'invalid_params')
+  assert.equal(readFileSync(mapping, 'utf8'), before)
+  await worker.deactivate()
+})
+
+test('a mapping file with an error: shown, never overwritten', async () => {
+  const worker = await start({ text: '{ "rules": [' })
+  const s = await worker.request('state.get')
+  assert.ok(s.error)
+  assert.equal(s.focus, null)
+  await assert.rejects(worker.request('enabled.set', { enabled: false }), (e) => e.code === 'conflict')
+  assert.equal(readFileSync(mapping, 'utf8'), '{ "rules": [')
+  await until(() => lastStatus(worker)?.text === 'AI account: mapping error', 'the error in the status bar')
+  assert.match(await worker.command('sync'), /^The mapping file has an error/)
+  await worker.deactivate()
+})
+
+test('enabled.set and the toggle command pause and resume switching', async () => {
+  const worker = await start()
+  const off = await worker.request('enabled.set', { enabled: false })
+  assert.deepEqual([off.enabled, saved().enabled], [false, false])
+  await until(() => lastStatus(worker)?.text === 'AI account: off', 'the paused status')
+  assert.equal(await worker.command('sync'), 'Switching accounts by project is off.')
+  assert.equal(await worker.command('toggle'), 'Switching accounts by project is on.')
+  assert.equal(saved().enabled, true)
+  assert.match(await worker.command('sync'), /^Claude: account 11111111/)
+  await worker.deactivate()
+})
+
+test('limits.set and setting.set: saved where they belong; the status bar item can be hidden', async () => {
+  const worker = await start()
+  const s = await worker.request('limits.set', { limitPercent: 95, keepSparePercent: 70 })
+  assert.deepEqual(s.limits, { limitPercent: 95, keepSparePercent: 70 })
+  assert.deepEqual(saved().limits, { limitPercent: 95, keepSparePercent: 70 })
+  const hidden = await worker.request('setting.set', { key: 'statusBar', value: false })
+  assert.equal(hidden.statusBar, false)
+  assert.equal(worker.host.data().settings.statusBar, false)
+  assert.equal(lastStatus(worker).visible, false)
+  await assert.rejects(worker.request('setting.set', { key: 'other', value: true }), (e) => e.code === 'invalid_params')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('a usage limit moves the project to its spare: one notification, a warning in the status bar', async () => {
+  const worker = await start({ usage: limited(GLOBEX) })
+  const s = await worker.request('sync.now')
+  assert.deepEqual([s.focus.rows[0].choice, s.focus.rows[0].account], ['spare', SPARE])
+  assert.equal(s.focus.rows[0].usage.primary.state, 'limited')
+  await until(() => worker.host.callsOf('notifications.show').length === 1, 'the notification')
+  assert.equal(worker.host.callsOf('notifications.show')[0].title, 'Claude: using the spare account')
+  assert.deepEqual([lastStatus(worker).text, lastStatus(worker).tone], ['Claude: account 22222222 (spare)', 'warning'])
+  await worker.request('sync.now')
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(worker.host.callsOf('notifications.show').length, 1)
+  // The limit is over: back on the main account, and that is said once too.
+  writeFileSync(readings, JSON.stringify({ version: 1, series: {} }))
+  writeFileSync(readings, JSON.stringify({ version: 1, series: { [`local|claude|${GLOBEX}|session`]: { points: [[Math.floor(Date.now() / 1000) - 5, 3, Math.floor(Date.now() / 1000) + 3600]] } } }))
+  await worker.request('sync.now')
+  await until(() => worker.host.callsOf('notifications.show').length === 2, 'the second notification')
+  assert.equal(worker.host.callsOf('notifications.show')[1].title, 'Claude: back on the main account')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('notifications can be switched off', async () => {
+  const worker = await start({ usage: limited(GLOBEX), settings: { notifyOnSwitch: false } })
+  const s = await worker.request('sync.now')
+  assert.equal(s.notifyOnSwitch, false)
+  assert.equal(s.focus.rows[0].choice, 'spare')
+  await until(() => lastStatus(worker)?.tone === 'warning', 'the status bar')
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(worker.host.callsOf('notifications.show').length, 0)
+  await worker.deactivate()
+})
+
+test('no mapping file yet: the first choice in the panel creates it', async () => {
+  const worker = await start()
+  rmSync(mapping)
+  const none = await worker.request('state.get')
+  assert.deepEqual([none.hasFile, none.entries.length, none.focus], [false, 3, null])
+  assert.match(await worker.command('sync'), /^No mapping yet/)
+  const s = await worker.request('mapping.set', { path: null, provider: 'claude', account: 'system' })
+  assert.equal(s.hasFile, true)
+  assert.deepEqual(saved(), { enabled: true, followFocus: true, launchHook: true, default: { accounts: { claude: 'system' } }, rules: [] })
+  await worker.deactivate()
+})
