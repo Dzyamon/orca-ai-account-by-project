@@ -1,5 +1,5 @@
 // The plugin's behaviour, with every side effect passed in so tests can run it without Orca.
-import { SYSTEM, accountFromPointer, chooseAccount, limitForecast, limitStatus, pathFromWorkspaceId, profileHome, providerOfAgent, resolveTargets, sameAccount } from './core.mjs'
+import { SYSTEM, accountFromPointer, chooseAccount, limitForecast, limitStatus, modelsWithReadings, pathFromWorkspaceId, profileHome, providerOfAgent, resolveTargets, sameAccount } from './core.mjs'
 
 const HOOK_BUDGET_MS = 1500 // Orca gives a hook 2 s; stay under it
 const FOCUS_DEBOUNCE_MS = 300
@@ -97,7 +97,8 @@ export function createSwitcher(deps) {
     return {
       t,
       status: (id) => (readings ? limitStatus(readings, provider, id, t, cfg.limits) : { state: 'unknown' }),
-      forecast: (id) => (readings ? limitForecast(readings, provider, id, t, cfg.limits) : null)
+      forecast: (id) => (readings ? limitForecast(readings, provider, id, t, cfg.limits) : null),
+      models: (id) => (readings ? modelsWithReadings(readings, provider, id) : [])
     }
   }
 
@@ -143,7 +144,7 @@ export function createSwitcher(deps) {
     const results = await Promise.all(
       Object.entries(t.accounts).map(async ([provider, a]) => {
         const d = await decide(cfg, provider, a)
-        const { status, forecast } = usageReader(cfg, provider)
+        const { status, forecast, models } = usageReader(cfg, provider)
         return {
           provider,
           account: d.account,
@@ -154,8 +155,8 @@ export function createSwitcher(deps) {
           label: a.label,
           via: a.via,
           usage: {
-            primary: { ...status(a.account), forecast: forecast(a.account) },
-            spare: a.spare ? { ...status(a.spare), forecast: forecast(a.spare) } : null
+            primary: { ...status(a.account), forecast: forecast(a.account), models: models(a.account) },
+            spare: a.spare ? { ...status(a.spare), forecast: forecast(a.spare), models: models(a.spare) } : null
           }
         }
       })
@@ -163,12 +164,28 @@ export function createSwitcher(deps) {
     return { ...t, results }
   }
 
-  async function syncToWorkspace(workspaceId, why) {
+  // Whether each mapped main account was at its limit when last looked at, so a usage check acts
+  // only when that flips, and a choice made by hand in Orca in between is left alone.
+  const limitSeen = new Map()
+  const limitKey = (r) => `${r.provider}|${String(r.primary).toLowerCase()}|${String(r.spare).toLowerCase()}`
+  const atLimit = (r) => r.usage?.primary?.state === 'limited'
+  const noteDecisions = (view) => {
+    for (const r of view?.results ?? []) if (r.spare) limitSeen.set(limitKey(r), atLimit(r))
+  }
+
+  /** `only`: the providers to select (all when omitted); the others are reported, not touched. */
+  async function syncToWorkspace(workspaceId, why, only = null) {
     const view = await inspect(workspaceId)
     if (!view) return null
     const where = view.workspacePath ?? view.projectPath
     await Promise.all(
       view.results.map(async (r) => {
+        if (only && !only.has(r.provider)) {
+          r.switched = false
+          r.was = null
+          r.failed = false
+          return
+        }
         const which = r.spare ? ` ${r.choice}: ${r.reason}` : ''
         const info = { cause: why, where, label: r.label, choice: r.choice, reason: r.spare ? r.reason : null }
         const done = await ensureSelected(r.provider, r.account, `${why} ${where} -> ${r.label} (${r.via})${which}`, info).catch(() => null)
@@ -177,12 +194,48 @@ export function createSwitcher(deps) {
         r.failed = done === null
       })
     )
+    noteDecisions(view)
     try {
       deps.onSync?.(view, why)
     } catch (e) {
       deps.log(`after sync: ${e?.message ?? e}`)
     }
     return view
+  }
+
+  /**
+   * While a project stays in focus: when the main account reaches its limit, or its limit window
+   * resets, select what the project should use now, at once, instead of waiting for the next
+   * focus or launch. Only those providers are touched. The first look acts only to leave a main
+   * account that is at its limit. Called when Orca's usage readings file changes and once a
+   * minute (a reset comes with no new reading).
+   */
+  let checking = false
+  async function checkLimits() {
+    const cfg = config()
+    if (!cfg || !cfg.followFocus || checking) return null
+    checking = true
+    try {
+      const ctx = await deps.host.call('workspace.readContext', {}).catch(() => null)
+      if (!ctx?.workspaceId) return null
+      const view = await inspect(ctx.workspaceId, cfg)
+      if (!view) return null
+      const due = new Set()
+      for (const r of view.results) {
+        if (!r.spare) continue
+        const now = atLimit(r)
+        const before = limitSeen.get(limitKey(r))
+        limitSeen.set(limitKey(r), now)
+        if (before === undefined ? !now : before === now) continue
+        const cur = await currentAccount(r.provider, false).catch(() => null)
+        if (cur !== null && sameAccount(cur, r.account)) continue
+        due.add(r.provider)
+      }
+      if (due.size === 0) return null
+      return await syncToWorkspace(ctx.workspaceId, 'usage limit', due)
+    } finally {
+      checking = false
+    }
   }
 
   async function syncToFocus(why) {
@@ -283,6 +336,7 @@ export function createSwitcher(deps) {
     onLaunch,
     syncToFocus,
     syncToWorkspace,
+    checkLimits,
     inspect,
     targetFor,
     decide,

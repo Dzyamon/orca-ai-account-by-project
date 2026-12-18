@@ -20,7 +20,7 @@ const win = (window: string, pct: number, resetsIn: number, state: WindowUsage['
 
 /** A mapping with a default, one project of its own, and a spare for the default. */
 export const sampleState: PanelState = {
-  version: '0.6.1',
+  version: '0.6.3',
   configPath: 'C:\\Users\\me\\AppData\\Roaming\\orca\\ai-account-by-project.json',
   hasFile: true,
   error: null,
@@ -84,7 +84,9 @@ export const sampleState: PanelState = {
         primaryLabel: 'Work',
         spare: SPARE,
         spareLabel: 'Work 2',
-        usage: { primary: usage(72, 'ok', NOW + 0.7 * HOUR), spare: usage(7, 'ok') }
+        usage: { primary: usage(72, 'ok', NOW + 0.7 * HOUR), spare: usage(7, 'ok') },
+        spareLacks: [],
+        spareNote: null
       }
     ]
   },

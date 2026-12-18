@@ -189,8 +189,10 @@ test('no mapping file yet: the first choice in the panel creates it', async () =
 const switches = () => JSON.parse(readFileSync(historyFile, 'utf8')).switches
 
 test('switch history: each switch is kept beside the mapping, newest first, ten at most, and shown in the panel', async () => {
-  const worker = await start({ usage: limited(GLOBEX) })
+  // Under the limit at start (at the limit, the start-up usage check would already switch).
+  const worker = await start()
   assert.deepEqual((await worker.request('state.get')).history, [])
+  writeFileSync(readings, JSON.stringify(limited(GLOBEX)))
   await worker.request('sync.now')
   await until(() => existsSync(historyFile) && switches().length > 0, 'the history file')
   const [first] = switches()
@@ -219,9 +221,10 @@ test('switch history: each switch is kept beside the mapping, newest first, ten 
 })
 
 test('switch history: a broken history file is read as empty and replaced by the next switch', async () => {
-  const worker = await start({ usage: limited(GLOBEX) })
+  const worker = await start()
   writeFileSync(historyFile, '{ "switches": [')
   assert.deepEqual((await worker.request('state.get')).history, [])
+  writeFileSync(readings, JSON.stringify(limited(GLOBEX)))
   await worker.request('sync.now')
   await until(() => readFileSync(historyFile, 'utf8').includes('"version": 1'), 'the rewritten history file')
   assert.equal(switches().length, 1)
@@ -302,8 +305,10 @@ test('switch history: an account changed in Orca, not by the plugin, is kept too
     await until(() => existsSync(historyFile) && JSON.parse(readFileSync(historyFile, 'utf8')).seen?.claude === GLOBEX, 'the account noted')
     assert.deepEqual(switches(), [])
     // Picked in Orca's account menu: the file Orca keeps for Claude changes.
+    const drawn = worker.host.callsOf('statusBar.update').length
     writeFileSync(pointerFile, homeOf(SPARE))
     await until(() => switches().length === 1, 'the change from the account file')
+    await until(() => worker.host.callsOf('statusBar.update').length > drawn, 'the status bar item drawn again')
     const [h] = switches()
     assert.deepEqual([h.provider, h.from, h.to, h.cause, h.where], ['claude', GLOBEX, SPARE, 'outside', null])
     let s = await worker.request('state.get')
@@ -319,6 +324,23 @@ test('switch history: an account changed in Orca, not by the plugin, is kept too
     assert.equal(switches().length, 2)
   } finally {
     writeFileSync(pointerFile, homeOf(GLOBEX))
+    await worker.deactivate()
+  }
+})
+
+test('usage readings: the main account reaching its limit while the project stays in focus moves it to the spare', async () => {
+  const worker = await start({ focus: 'C:\\Projects\\globex' })
+  try {
+    await worker.request('state.get')
+    await new Promise((r) => setTimeout(r, 600)) // past the start-up check and the focus debounce
+    assert.deepEqual(switches(), [])
+    // Orca writes a new reading: nothing else happens, no focus change, no sync.
+    writeFileSync(readings, JSON.stringify(limited(GLOBEX)))
+    await until(() => existsSync(historyFile) && switches().length > 0, 'a switch from the readings file')
+    const [h] = switches()
+    assert.deepEqual([h.from.toLowerCase(), h.to, h.cause, h.choice], [GLOBEX, SPARE, 'usage limit', 'spare'])
+    assert.match(h.reason, /session 100%/)
+  } finally {
     await worker.deactivate()
   }
 })

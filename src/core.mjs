@@ -272,6 +272,21 @@ export function limitStatus(readings, provider, accountId, nowMs, limits) {
 const seriesId = (accountId) => (sameAccount(accountId, SYSTEM) ? 'default' : accountId)
 
 /**
+ * Models that have their own usage window for this account in Orca's readings, such as
+ * `fableWeekly` -> "Fable". An account with no such reading may not offer that model at all.
+ */
+export function modelsWithReadings(readings, provider, accountId) {
+  const prefix = `local|${provider}|${seriesId(accountId)}|`
+  const out = new Set()
+  for (const [key, v] of Object.entries(readings?.series ?? {})) {
+    if (!key.toLowerCase().startsWith(prefix.toLowerCase()) || !Array.isArray(v?.points) || v.points.length === 0) continue
+    const m = /^([a-z][a-z0-9]*?)(Weekly|Daily|Session|Monthly)$/.exec(key.slice(prefix.length))
+    if (m && m[1] !== 'session' && m[1] !== 'weekly') out.add(m[1][0].toUpperCase() + m[1].slice(1))
+  }
+  return [...out].sort()
+}
+
+/**
  * Every usage window of one account, for the panel's overview: [{ window, pct, resetsAt (ms),
  * at (ms), state, hasReset }]. A window that has reset since its last reading is at 0% as far as
  * anyone knows, and says so with hasReset. Windows with no reading are left out.

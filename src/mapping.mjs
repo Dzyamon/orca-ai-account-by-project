@@ -182,23 +182,74 @@ export function focusRows(view, lists = {}) {
     primaryLabel: accountLabel(lists[r.provider], r.primary),
     spare: r.spare ?? null,
     spareLabel: r.spare ? accountLabel(lists[r.provider], r.spare) : null,
-    usage: { primary: usage(r.usage?.primary), spare: r.spare ? usage(r.usage?.spare) : null }
+    usage: { primary: usage(r.usage?.primary), spare: r.spare ? usage(r.usage?.spare) : null },
+    spareLacks: spareLacks(r),
+    spareNote: r.spare ? lacksSentence(accountLabel(lists[r.provider], r.spare), spareLacks(r)) || null : null
   }))
 }
 
-/** Status bar item: text, tone and tooltip for the focused workspace. */
+/**
+ * Models the main account has a usage reading for and the spare has none: the spare may not
+ * offer them (a plan without that model), so chats that use one need another model there.
+ */
+export function spareLacks(r) {
+  if (!r?.spare) return []
+  const have = new Set((r.usage?.spare?.models ?? []).map((m) => m.toLowerCase()))
+  return (r.usage?.primary?.models ?? []).filter((m) => !have.has(m.toLowerCase()))
+}
+
+/** "Fable", "Fable or Opus": for the sentences below. */
+export const modelList = (names) => (names.length <= 1 ? names.join('') : `${names.slice(0, -1).join(', ')} or ${names.at(-1)}`)
+export const lacksSentence = (label, names) =>
+  names.length === 0 ? '' : `${label} has no ${modelList(names)} usage, so it may not offer ${names.length > 1 ? 'them' : 'it'}: pick another model in chats that use ${names.length > 1 ? 'them' : 'it'}.`
+
+/**
+ * The rows with the account Orca has selected now (`current`: per provider), where that is not
+ * the one chosen for the project: someone picked another account in Orca since the last sync.
+ */
+export function selectedRows(rows, current = {}, lists = {}) {
+  return (rows ?? []).map((r) => {
+    const cur = current[r.provider]
+    if (typeof cur !== 'string' || cur === '' || sameAccount(cur, r.account)) return r
+    const choice = r.spare && sameAccount(cur, r.spare) ? 'spare' : sameAccount(cur, r.primary) ? 'primary' : 'other'
+    return { ...r, selected: cur, selectedLabel: accountLabel(lists[r.provider], cur), selectedChoice: choice }
+  })
+}
+
+const STATUS_NOTE = 'Chats use it from their next message; running terminal agents keep theirs.'
+/** Orca refuses a status bar tooltip longer than this. */
+export const TOOLTIP_MAX = 256
+
+/** Joins tooltip lines within TOOLTIP_MAX: drops the note, then the place, then cuts the rest. */
+export function fitTooltip(where, lines, note = STATUS_NOTE) {
+  for (const parts of [[where, ...lines, note], [where, ...lines], lines]) {
+    const text = parts.filter(Boolean).join('\n')
+    if (text.length <= TOOLTIP_MAX) return text
+  }
+  return lines.join('\n').slice(0, TOOLTIP_MAX - 1) + '…'
+}
+
+/**
+ * Status bar item: text, tone and tooltip for the focused workspace. It names the account that
+ * is selected in Orca now, which selectedRows() adds when it is not the project's choice.
+ */
 export function statusLine({ enabled, error, rows, where }) {
   if (error) return { text: 'AI account: mapping error', tone: 'danger', tooltip: error }
   if (!enabled) return { text: 'AI account: off', tone: 'neutral', tooltip: 'Switching accounts by project is off.' }
   if (!rows || rows.length === 0) return { text: 'AI account: not set', tone: 'neutral', tooltip: where ? `No account is mapped for ${where}.` : 'No project in focus.' }
   const first = rows[0]
   const more = rows.length > 1 ? ` +${rows.length - 1}` : ''
-  const onSpare = rows.some((r) => r.choice === 'spare')
-  const lines = rows.map((r) => `${r.name}: ${r.accountLabel}${r.spare ? ` (${r.reason})` : ''}`)
+  const choice = (r) => r.selectedChoice ?? r.choice
+  const onSpare = rows.some((r) => choice(r) === 'spare')
+  const lines = rows.map((r) =>
+    r.selected
+      ? `${r.name}: ${r.selectedLabel} (selected in Orca; project uses ${r.accountLabel})`
+      : `${r.name}: ${r.accountLabel}${r.spare ? ` (${r.reason})` : ''}${choice(r) === 'spare' && r.spareLacks?.length ? `. ${lacksSentence(r.spareLabel ?? 'The spare', r.spareLacks)}` : ''}`
+  )
   return {
-    text: `${first.name}: ${first.accountLabel}${first.choice === 'spare' ? ' (spare)' : ''}${more}`,
+    text: `${first.name}: ${first.selectedLabel ?? first.accountLabel}${choice(first) === 'spare' ? ' (spare)' : ''}${more}`,
     tone: onSpare ? 'warning' : 'neutral',
-    tooltip: [where, ...lines].filter(Boolean).join('\n')
+    tooltip: fitTooltip(where, lines)
   }
 }
 

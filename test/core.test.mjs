@@ -272,3 +272,22 @@ test('own plugin key with two copies loaded: this folder, then a live one, then 
   assert.equal(pickPluginKey([{ ...installed, status: 'disabled' }, dev], id, { version: '0.5.0' }), dev.pluginKey, 'a live copy beats a matching version')
   assert.equal(pickPluginKey([installed, dev], id), installed.pluginKey, 'nothing to tell them apart: the first')
 })
+
+test('modelsWithReadings: model windows of one account only, never session or weekly', async () => {
+  const { modelsWithReadings } = await import('../src/core.mjs')
+  const id = '11111111-1111-4111-8111-111111111111'
+  const readings = {
+    series: {
+      [`local|claude|${id}|session`]: { points: [[1, 2, 3]] },
+      [`local|claude|${id}|weekly`]: { points: [[1, 2, 3]] },
+      [`local|claude|${id}|fableWeekly`]: { points: [[1, 2, 3]] },
+      [`local|claude|${id}|opusWeekly`]: { points: [] },
+      [`local|claude|other|sonnetWeekly`]: { points: [[1, 2, 3]] },
+      [`local|claude|default|fableWeekly`]: { points: [[1, 2, 3]] }
+    }
+  }
+  assert.deepEqual(modelsWithReadings(readings, 'claude', id), ['Fable'])
+  assert.deepEqual(modelsWithReadings(readings, 'claude', 'system'), ['Fable'])
+  assert.deepEqual(modelsWithReadings(readings, 'codex', id), [])
+  assert.deepEqual(modelsWithReadings(null, 'claude', id), [])
+})

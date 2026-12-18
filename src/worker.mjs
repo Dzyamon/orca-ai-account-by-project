@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CONFIG_FILE, PROVIDERS, defaultConfigPath, parseConfig, pickPluginKey, readAccountList, sameAccount } from './core.mjs'
-import { EMPTY_MAPPING, PROVIDER_NAMES, accountLabel, buildPanelState, focusRows, plainReason, setEnabled, setEntry, setLimits, statusLine } from './mapping.mjs'
+import { EMPTY_MAPPING, PROVIDER_NAMES, accountLabel, buildPanelState, focusRows, lacksSentence, plainReason, selectedRows, spareLacks, setEnabled, setEntry, setLimits, statusLine } from './mapping.mjs'
 import { orcaCli as findOrcaCli, orcaDataDir as findOrcaDataDir } from './paths.mjs'
 import { createSwitcher } from './switcher.mjs'
 
@@ -266,7 +266,10 @@ export default function activate(orca) {
           orca.log(`${provider}: account changed in Orca, from ${before} to ${now}`)
         }
         writeHistoryFile(file)
-        if (before) changed()
+        if (before) {
+          changed()
+          void refreshStatus()
+        }
       })
       .catch((e) => logOnce(`account change not noted: ${e?.message ?? e}`))
     return historyTurn
@@ -398,8 +401,13 @@ export default function activate(orca) {
       const cur = readMapping()
       const enabled = cur.cfg ? cur.cfg.enabled : cur.raw?.enabled !== false
       const v = view !== undefined ? view : enabled ? await focusView(cur.cfg) : null
-      const lists = await listsFor((v?.results ?? []).map((r) => r.provider))
-      const line = statusLine({ enabled, error: cur.error, rows: focusRows(v, lists), where: v ? (v.workspacePath ?? v.projectPath) : null })
+      const providers = (v?.results ?? []).map((r) => r.provider)
+      const lists = await listsFor(providers)
+      // The item names the account selected in Orca now, also after a change made in Orca itself.
+      // A dry run selects nothing, so there it names the account the project would get.
+      const current = {}
+      if (!dryRun) for (const p of providers) current[p] = await sw.current(p).catch(() => null)
+      const line = statusLine({ enabled, error: cur.error, rows: selectedRows(focusRows(v, lists), current, lists), where: v ? (v.workspacePath ?? v.projectPath) : null })
       const visible = (await setting('statusBar', true)) !== false
       if (turn !== statusTurn) return
       await orca.host.call('statusBar.update', { id: STATUS_ITEM, text: line.text, tone: line.tone, tooltip: line.tooltip, visible })
@@ -433,7 +441,13 @@ export default function activate(orca) {
       try {
         await orca.host.call('notifications.show', {
           title: r.choice === 'spare' ? `${name}: using the spare account` : `${name}: back on the main account`,
-          body: `${accountLabel(lists[r.provider], r.account)} for ${r.label}: ${plainReason(r.reason)}`.slice(0, 400)
+          body: [
+            `${accountLabel(lists[r.provider], r.account)} for ${r.label}: ${plainReason(r.reason)}.`,
+            r.choice === 'spare' ? lacksSentence(accountLabel(lists[r.provider], r.spare), spareLacks(r)) : ''
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .slice(0, 400)
         })
       } catch (e) {
         logOnce(`notification not shown: ${e?.message ?? e}`)
@@ -543,7 +557,8 @@ export default function activate(orca) {
   let pointerTimer = null
   const pointerChanged = () => {
     clearTimeout(pointerTimer)
-    pointerTimer = setTimeout(() => void noticeOutside('claude'), 300)
+    // Redraw the status bar item too, whoever made the change.
+    pointerTimer = setTimeout(() => void noticeOutside('claude').then(() => refreshStatus()), 300)
   }
   try {
     const watcher = watch(dirname(pointer), (_event, name) => {
@@ -554,10 +569,34 @@ export default function activate(orca) {
   } catch (e) {
     logOnce(`account file not followed: ${e?.message ?? e}`)
   }
-  const poll = setInterval(() => void noticeOutside('claude'), POINTER_POLL_MS)
+  // Usage: Orca rewrites its readings file while an account is in use. A change that moves the
+  // focused project to its spare (or back after a reset) is applied at once; the minute poll
+  // covers resets, which happen with no new reading.
+  const checkUsage = () =>
+    void sw
+      .checkLimits()
+      .then((view) => (view ? undefined : refreshStatus()))
+      .catch((e) => logOnce(`usage check failed: ${e?.message ?? e}`))
+  let usageTimer = null
+  try {
+    const usageWatcher = watch(dirname(readingsFile), (_event, name) => {
+      if (name && String(name).toLowerCase() !== basename(readingsFile).toLowerCase()) return
+      clearTimeout(usageTimer)
+      usageTimer = setTimeout(checkUsage, 1000)
+    })
+    usageWatcher.on('error', (e) => logOnce(`usage readings not followed: ${e?.message ?? e}`))
+    disposables.push({ dispose: () => (usageWatcher.close(), clearTimeout(usageTimer)) })
+  } catch (e) {
+    logOnce(`usage readings not followed: ${e?.message ?? e}`)
+  }
+  const poll = setInterval(() => {
+    void noticeOutside('claude')
+    checkUsage()
+  }, POINTER_POLL_MS)
   poll.unref?.()
   disposables.push({ dispose: () => (clearInterval(poll), clearTimeout(pointerTimer)) })
   void noticeOutside('claude')
+  checkUsage()
 
   void refreshStatus()
   orca.log(`ai-account-by-project ${version ?? ''} active (config ${configPath}${dryRun ? ', dry run' : ''})`)

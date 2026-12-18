@@ -63,6 +63,10 @@ export type FocusRow = {
   spare: string | null
   spareLabel: string | null
   usage: { primary: Usage; spare: Usage | null }
+  /** Models the main account has a usage reading for and the spare has none. */
+  spareLacks: string[]
+  /** A sentence about those models for the person, or null. */
+  spareNote: string | null
 }
 
 export type ProviderInfo = {

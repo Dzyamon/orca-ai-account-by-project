@@ -2,12 +2,18 @@
   "manifestVersion": 2,
   "id": "ai-account-by-project",
   "name": "AI account by project",
-  "version": "0.6.1",
+  "version": "0.6.3",
   "description": "Picks the account of every Orca agent provider (Claude, Codex, OpenCode, Devin, Antigravity) and per-agent env such as GEMINI_CLI_HOME from the project folder, with an optional spare account for when the main one is at its usage limit. Panel, status bar item and a mapping file in Orca's data folder.",
   "engines": {
     "orca": ">=1.4.313"
   },
   "license": "MIT",
+  "author": {
+    "name": "Dzyamon",
+    "url": "https://github.com/Dzyamon"
+  },
+  "repository": "https://github.com/Dzyamon/orca-ai-account-by-project",
+  "homepage": "https://github.com/Dzyamon/orca-ai-account-by-project",
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.mjs",
@@ -80,5 +86,17 @@
         "onError": "pass"
       }
     ]
-  }
+  },
+  "icon": "images/icon.png",
+  "cover": {
+    "path": "images/cover.png",
+    "alt": "The AI account panel: the main account in use with a limit forecast, and the spare in use while the main one is at its limit"
+  },
+  "screenshots": [
+    {
+      "path": "images/screenshot-panel.png",
+      "alt": "Three views of the AI account panel: the main account in use with a limit forecast, the spare in use while the main one is at its limit, and the light theme",
+      "caption": "Main account, spare at a limit, and the light theme"
+    }
+  ]
 }

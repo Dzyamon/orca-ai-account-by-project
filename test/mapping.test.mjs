@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { parseConfig } from '../src/core.mjs'
-import { accountLabel, accountsOverview, buildPanelState, focusRows, historyRows, plainReason, setEnabled, setEntry, setLimits, statusLine } from '../src/mapping.mjs'
+import { accountLabel, accountsOverview, buildPanelState, focusRows, historyRows, plainReason, selectedRows, setEnabled, setEntry, setLimits, statusLine } from '../src/mapping.mjs'
 
 const ACME = '33333333-3333-4333-8333-333333333333'
 const GLOBEX = '11111111-1111-4111-8111-111111111111'
@@ -109,6 +109,26 @@ test('focusRows and statusLine: the account in use, a warning while it is the sp
   assert.equal(statusLine({ enabled: true, rows: [] }).text, 'AI account: not set')
   assert.equal(statusLine({ enabled: true, error: 'bad json', rows }).tone, 'danger')
   assert.equal(plainReason('both limited; primary resets first'), 'both limited; main account resets first')
+})
+
+test('selectedRows and statusLine: the status bar names the account selected in Orca now', () => {
+  const line = (choice, current) => statusLine({ enabled: true, error: null, rows: selectedRows(focusRows(view(choice), lists), current, lists), where: 'x' })
+  // The project's own choice is selected, or nothing is known: the rows stay as they are.
+  const rows = focusRows(view('spare'), lists)
+  assert.deepEqual(selectedRows(rows, { claude: SPARE.toUpperCase() }, lists), rows)
+  assert.deepEqual(selectedRows(rows, {}, lists), rows)
+  assert.deepEqual(selectedRows(rows, { claude: null }, lists), rows)
+  // The last sync chose the spare; the main account was picked in Orca since.
+  const main = line('spare', { claude: GLOBEX })
+  assert.deepEqual([main.text, main.tone], ['Claude: One', 'neutral'])
+  assert.match(main.tooltip, /Claude: One \(selected in Orca; project uses two@example\.com\)/)
+  // The other way round: the spare was picked in Orca.
+  const spare = line('primary', { claude: SPARE })
+  assert.deepEqual([spare.text, spare.tone], ['Claude: two@example.com (spare)', 'warning'])
+  // An account the project does not use at all.
+  const other = line('primary', { claude: ACME })
+  assert.deepEqual([other.text, other.tone], ['Claude: Three', 'neutral'])
+  assert.match(other.tooltip, /running terminal agents keep theirs\.$/)
 })
 
 test('buildPanelState: default, Orca projects, then other mapped folders; what each inherits', () => {
@@ -252,3 +272,28 @@ function createView() {
   }
   return v
 }
+
+test('spareLacks and the spare note: models the main account has a reading for and the spare has none', () => {
+  const v = view('spare')
+  v.results[0].usage.primary.models = ['Fable', 'Opus']
+  v.results[0].usage.spare = { state: 'ok', models: ['opus'] }
+  const [row] = focusRows(v, lists)
+  assert.deepEqual(row.spareLacks, ['Fable'])
+  assert.equal(row.spareNote, 'two@example.com has no Fable usage, so it may not offer it: pick another model in chats that use it.')
+  assert.match(statusLine({ enabled: true, rows: [row], where: 'x' }).tooltip, /may not offer it/)
+  v.results[0].usage.spare.models = []
+  assert.match(focusRows(v, lists)[0].spareNote, /no Fable or Opus usage, so it may not offer them/)
+  assert.equal(focusRows(view('primary'), lists)[0].spareNote, null)
+})
+
+test('statusLine: the tooltip stays within Orca\'s 256 characters, dropping the note first', async () => {
+  const { statusLine, TOOLTIP_MAX } = await import('../src/mapping.mjs')
+  const long = 'A rather long account name here'
+  const row = (name) => ({ name, accountLabel: long, spare: 'x', spareLabel: long + ' 2', choice: 'spare', reason: 'primary limited: session 100%, resets 2026-12-18T23:50Z', spareLacks: ['Fable', 'Opus'] })
+  const one = statusLine({ enabled: true, rows: [row('Claude')], where: 'C:\\Projects\\some-long-project-folder-name' })
+  assert.ok(one.tooltip.length <= TOOLTIP_MAX, one.tooltip.length)
+  assert.match(one.tooltip, /Fable/)
+  const many = statusLine({ enabled: true, rows: ['Claude', 'Codex', 'OpenCode'].map(row), where: 'C:\\x' })
+  assert.ok(many.tooltip.length <= TOOLTIP_MAX, many.tooltip.length)
+  assert.ok(many.tooltip.endsWith('…'))
+})

@@ -34,7 +34,7 @@ function fake({ claude = home(GLOBEX), others = {}, focus = null, cfg = config, 
     userHome: 'C:\\Users\\user',
     readConfig: () => cfg,
     readReadings: () => (typeof readings === 'function' ? readings() : readings),
-    now: () => now,
+    now: () => (typeof now === 'function' ? now() : now),
     readClaudePointer: () => state.claude,
     listAccounts: async (p) => {
       state.lists++
@@ -303,4 +303,61 @@ test('inspect: a steady rise is carried forward to the limit; an idle account ha
   assert.equal(r.usage.spare.forecast, null)
   const idle = fake({ now: NOW, readings: usageOf(GLOBEX, 40, NOW + 3600e3) })
   assert.equal((await idle.sw.inspect(GLOBEX_WS)).results[0].usage.primary.forecast, null)
+})
+
+test('usage while in focus: the main account reaching its limit moves to the spare at once, and back after the reset', async () => {
+  let t = NOW
+  let readings = usageOf(GLOBEX, 95, NOW + 3600e3)
+  const synced = []
+  const { sw, state, flush } = fake({ claude: home(GLOBEX), focus: GLOBEX_WS, now: () => t, readings: () => readings, onSync: (_v, why) => synced.push(why) })
+  focusOn(sw, GLOBEX_WS)
+  await flush()
+  assert.deepEqual(state.selects, [])
+  // Nothing changed: a check does nothing.
+  assert.equal(await sw.checkLimits(), null)
+  // Orca's readings show the limit: the spare is selected without a new focus.
+  readings = usageOf(GLOBEX, 100, NOW + 3600e3)
+  const view = await sw.checkLimits()
+  assert.equal(view.results[0].switched, true)
+  assert.deepEqual(state.selects, [`claude=${SPARE}`])
+  assert.equal(synced.at(-1), 'usage limit')
+  assert.equal(await sw.checkLimits(), null)
+  // Its window resets: back to the main account on the next check (the minute poll).
+  t = NOW + 3601e3
+  await sw.checkLimits()
+  assert.deepEqual(state.selects, [`claude=${SPARE}`, `claude=${GLOBEX}`])
+})
+
+test('usage while in focus: a choice made by hand is left alone until the decision changes', async () => {
+  let readings = usageOf(GLOBEX, 50, NOW + 3600e3)
+  const { sw, state, flush } = fake({ claude: home(GLOBEX), focus: GLOBEX_WS, now: NOW, readings: () => readings })
+  focusOn(sw, GLOBEX_WS)
+  await flush()
+  // The person picks the spare in Orca while the main account is fine: no check undoes it.
+  state.claude = home(SPARE)
+  readings = usageOf(GLOBEX, 60, NOW + 3600e3)
+  assert.equal(await sw.checkLimits(), null)
+  assert.deepEqual(state.selects, [])
+})
+
+test('usage while in focus: with no earlier decision it only leaves a main account at its limit; off without followFocus', async () => {
+  const limited = usageOf(GLOBEX, 100, NOW + 3600e3)
+  const a = fake({ claude: home(GLOBEX), focus: GLOBEX_WS, now: NOW, readings: limited })
+  await a.sw.checkLimits()
+  assert.deepEqual(a.state.selects, [`claude=${SPARE}`])
+  const b = fake({ claude: home(SPARE), focus: GLOBEX_WS, now: NOW, readings: usageOf(GLOBEX, 10, NOW + 3600e3) })
+  assert.equal(await b.sw.checkLimits(), null)
+  assert.deepEqual(b.state.selects, [])
+  const c = fake({ claude: home(GLOBEX), focus: GLOBEX_WS, now: NOW, readings: limited, cfg: { ...config, followFocus: false } })
+  assert.equal(await c.sw.checkLimits(), null)
+  const d = fake({ claude: home(GLOBEX), focus: null, now: NOW, readings: limited })
+  assert.equal(await d.sw.checkLimits(), null)
+  assert.deepEqual([c.state.selects, d.state.selects], [[], []])
+})
+
+test('inspect: models with their own usage reading, per account', async () => {
+  const fable = { version: 1, series: { [`local|claude|${GLOBEX}|fableWeekly`]: { points: [[sec(NOW - 60000), 58, sec(NOW + 3600e3)]] } } }
+  const { sw } = fake({ claude: home(GLOBEX), now: NOW, readings: merge(usageOf(GLOBEX, 100, NOW + 3600e3), usageOf(SPARE, 20, NOW + 3600e3), fable) })
+  const view = await sw.inspect(GLOBEX_WS)
+  assert.deepEqual([view.results[0].usage.primary.models, view.results[0].usage.spare.models], [['Fable'], []])
 })

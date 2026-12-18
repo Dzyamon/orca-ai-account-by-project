@@ -127,6 +127,11 @@ function focusRow(s: PanelState, r: FocusRow) {
       ) : null}
       {usageLine('Main', r.primaryLabel, r.usage.primary, s.limits.limitPercent)}
       {r.spare && r.spareLabel ? usageLine('Spare', r.spareLabel, r.usage.spare, s.limits.limitPercent) : null}
+      {r.choice === 'spare' && r.spareNote ? (
+        <Text tone="warning" size="xs">
+          {r.spareNote}
+        </Text>
+      ) : null}
       {elsewhere ? (
         <Text tone="warning" size="xs">
           {`Orca has ${provider.currentLabel} selected now. New chats use that until the next sync.`}

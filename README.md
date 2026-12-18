@@ -22,8 +22,12 @@ right one when you focus a project and when an agent starts in a terminal.
   one launch (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), without changing the app-wide selection.
 - **Spare account:** a rule may name a spare for its main account. The plugin uses the main
   account unless Orca's usage readings show it at its limit, the spare while it is limited, and
-  the main one again once its limit window has reset. A project never moves to an account its
-  own rule does not name.
+  the main one again once its limit window has reset. This also happens while you stay in the
+  project: when Orca's readings show the main account reaching its limit, or its window resets,
+  the focused project moves at once. A project never moves to an account its own rule does not
+  name. When the spare has no usage readings for a model the main account has (for example a
+  weekly limit for one model), the panel, tooltip and notification say the spare may not offer
+  that model.
 - **Per-agent environment:** variables added to one agent's terminal launches in a project, for
   example a separate `GEMINI_CLI_HOME`.
 
@@ -53,8 +57,10 @@ The screenshots show sample accounts.
   - **Usage limits and alerts:** the two usage thresholds, and the notification and status bar
     switches.
   - A switch at the top pauses the plugin.
-- **Status bar item:** the account of the focused project, marked when the spare is in use.
-  Clicking it opens the panel.
+- **Status bar item:** the account that is selected now for the focused project's provider,
+  marked when it is the spare. It follows a change you make in Orca's own account menu too. It is
+  the account Orca chats use from their next message and new agents get; a terminal agent that
+  is already running keeps the account it started with. Clicking it opens the panel.
 - **Notification:** when a project moves to its spare account, and when it is back on the main
   one. It can be turned off in the panel or in the plugin's settings.
 - **Commands:** *Open the AI account panel*, *Sync account now* and *Pause or resume switching*.
@@ -121,8 +127,10 @@ write it by hand. It is read fresh on every event, so edits apply at once. See [
    main one is still at `keepSparePercent` or more, it stays on the spare.
 4. With no usage reading for the main account: whichever of the two is selected now.
 
-The choice is made when you focus a workspace and when an agent starts, not in the middle of a
-running session.
+The choice is made when you focus a workspace, when an agent starts, and while the project stays
+in focus when the main account reaches its limit or its limit window resets (checked when Orca
+writes new usage readings and once a minute). Orca chats use the new account from their next
+message; a terminal agent that is already running keeps the account it started with.
 
 ## Command line (optional)
 
@@ -156,7 +164,8 @@ node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
 ## Limits
 
 - The selection is app-wide per provider. With two projects open, the last focused one decides
-  what the next chat uses. Running sessions keep their account.
+  what the chats use. Orca's own usage indicator shows the selected account, not the one a
+  given chat started on. Terminal agents that are already running keep their account.
 - Chats started in a workspace you are not focused on use whatever is selected at that moment.
   Orca has no hook for chat launches; only terminal launches are set per launch.
 - The usage readings file and the Claude pointer file are Orca internals, not a public API. A
