@@ -1,10 +1,10 @@
 // Orca plugin entry: wires the switcher to Orca's events, hooks, panel, status bar and the `orca` CLI.
 import { execFile } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, watch, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CONFIG_FILE, PROVIDERS, defaultConfigPath, parseConfig, pickPluginKey, readAccountList } from './core.mjs'
+import { CONFIG_FILE, PROVIDERS, defaultConfigPath, parseConfig, pickPluginKey, readAccountList, sameAccount } from './core.mjs'
 import { EMPTY_MAPPING, PROVIDER_NAMES, accountLabel, buildPanelState, focusRows, plainReason, setEnabled, setEntry, setLimits, statusLine } from './mapping.mjs'
 import { orcaCli as findOrcaCli, orcaDataDir as findOrcaDataDir } from './paths.mjs'
 import { createSwitcher } from './switcher.mjs'
@@ -14,6 +14,7 @@ const PANEL = 'accounts'
 const UI_BACKUPS_KEPT = 20
 const HISTORY_FILE = 'ai-account-by-project-history.json'
 const HISTORY_KEPT = 10
+const POINTER_POLL_MS = 60_000 // backs up the watch on Claude's selected-account file
 
 let switcher = null
 let disposables = []
@@ -166,15 +167,46 @@ export default function activate(orca) {
     }
   }
 
-  /** The last switches, newest first, from the file beside the mapping. */
-  function readHistory() {
+  /**
+   * The history file beside the mapping: `switches`, newest first, and `seen`, the account of each
+   * provider as the plugin last saw it, so that a change made in Orca (its account menu, or its
+   * own switching at a usage limit) shows up next to the plugin's own switches.
+   */
+  function readHistoryFile() {
     try {
-      const switches = JSON.parse(readFileSync(historyPath, 'utf8'))?.switches
-      return Array.isArray(switches) ? switches : []
+      const file = JSON.parse(readFileSync(historyPath, 'utf8'))
+      const seen = file?.seen && typeof file.seen === 'object' && !Array.isArray(file.seen) ? file.seen : {}
+      return { seen: { ...seen }, switches: Array.isArray(file?.switches) ? file.switches : [] }
     } catch {
-      return []
+      return { seen: {}, switches: [] }
     }
   }
+
+  function writeHistoryFile(file) {
+    mkdirSync(dirname(historyPath), { recursive: true })
+    const tmp = `${historyPath}.tmp-${process.pid}`
+    writeFileSync(tmp, JSON.stringify({ version: 1, seen: file.seen, switches: file.switches.slice(0, HISTORY_KEPT) }, null, 2) + '\n')
+    renameSync(tmp, historyPath)
+  }
+
+  const readHistory = () => readHistoryFile().switches
+
+  const outsideEntry = (provider, from, to, at, list) => ({
+    at,
+    provider,
+    from,
+    fromLabel: accountLabel(list, from),
+    to,
+    toLabel: accountLabel(list, to),
+    where: null,
+    label: null,
+    cause: 'outside',
+    choice: null,
+    reason: null
+  })
+
+  // Providers this plugin is switching right now: their change is its own, not one made in Orca.
+  const ownSwitches = new Map()
 
   /** Adds one switch to the history file, one write at a time, and tells the panel. */
   let historyTurn = Promise.resolve()
@@ -182,6 +214,15 @@ export default function activate(orca) {
     historyTurn = historyTurn
       .then(async () => {
         const lists = await listsFor([ev.provider])
+        const file = readHistoryFile()
+        const earlier = []
+        if (!dryRun) {
+          // A dry run selects nothing, so it leaves what was seen alone.
+          const before = file.seen[ev.provider]
+          if (before && ev.from && !sameAccount(before, ev.from)) earlier.push(outsideEntry(ev.provider, before, ev.from, ev.at - 1, lists[ev.provider]))
+          file.seen[ev.provider] = ev.to
+          ownSwitches.delete(ev.provider)
+        }
         const entry = {
           at: ev.at,
           provider: ev.provider,
@@ -196,13 +237,47 @@ export default function activate(orca) {
           reason: ev.reason ?? null,
           ...(dryRun ? { dryRun: true } : {})
         }
-        mkdirSync(dirname(historyPath), { recursive: true })
-        const tmp = `${historyPath}.tmp-${process.pid}`
-        writeFileSync(tmp, JSON.stringify({ version: 1, switches: [entry, ...readHistory()].slice(0, HISTORY_KEPT) }, null, 2) + '\n')
-        renameSync(tmp, historyPath)
+        writeHistoryFile({ seen: file.seen, switches: [entry, ...earlier, ...file.switches] })
         changed()
       })
       .catch((e) => logOnce(`switch history not saved: ${e?.message ?? e}`))
+    return historyTurn
+  }
+
+  /**
+   * Compares a provider's account with the one last seen and keeps a change made in Orca. The
+   * first look only notes the account. Runs in turn with recordSwitch, so it never takes the
+   * plugin's own switch for one made in Orca.
+   */
+  function noticeOutside(provider) {
+    if (dryRun && provider !== 'claude') return historyTurn // a dry run lists no accounts
+    historyTurn = historyTurn
+      .then(async () => {
+        if (ownSwitches.has(provider)) return
+        const now = await sw.current(provider).catch(() => null)
+        if (typeof now !== 'string' || now === '') return
+        const file = readHistoryFile()
+        const before = file.seen[provider]
+        if (before && sameAccount(before, now)) return
+        file.seen[provider] = now
+        if (before) {
+          const lists = await listsFor([provider])
+          file.switches.unshift(outsideEntry(provider, before, now, Date.now(), lists[provider]))
+          orca.log(`${provider}: account changed in Orca, from ${before} to ${now}`)
+        }
+        writeHistoryFile(file)
+        if (before) changed()
+      })
+      .catch((e) => logOnce(`account change not noted: ${e?.message ?? e}`))
+    return historyTurn
+  }
+
+  /** Looks at every provider the mapping names (Claude always, its file is cheap to read). */
+  function noticeAll() {
+    const named = new Set(['claude'])
+    const cfg = readMapping().cfg
+    for (const rule of [cfg?.default, ...(cfg?.rules ?? [])]) for (const p of Object.keys(rule?.accounts ?? {})) named.add(p)
+    for (const p of named) if (PROVIDERS.includes(p)) void noticeOutside(p)
     return historyTurn
   }
 
@@ -237,7 +312,13 @@ export default function activate(orca) {
       dryRun ? { active: null, accounts: [] } : readAccountList(provider, await runOrca(orcaCli, ['account', 'list', '--agent', provider])),
     selectAccount: async (provider, id) => {
       if (dryRun) return orca.log(`[dry run] would run: orca account select --agent ${provider} --account ${id}`)
-      await runOrca(orcaCli, ['account', 'select', '--agent', provider, '--account', id])
+      ownSwitches.set(provider, id)
+      try {
+        await runOrca(orcaCli, ['account', 'select', '--agent', provider, '--account', id])
+      } catch (e) {
+        ownSwitches.delete(provider)
+        throw e
+      }
     },
     onSync: (view) => {
       void afterSync(view)
@@ -361,6 +442,7 @@ export default function activate(orca) {
   }
 
   async function afterSync(view) {
+    noticeAll()
     await refreshStatus(view)
     changed()
     await notifyLimitMoves(view).catch((e) => logOnce(`notification failed: ${e?.message ?? e}`))
@@ -384,7 +466,10 @@ export default function activate(orca) {
   const optional = (v, name) => (v === null || v === undefined ? v : str(v, name))
 
   const handlers = {
-    'state.get': (input) => panelState({ fresh: input?.fresh === true }),
+    'state.get': async (input) => {
+      await noticeAll()
+      return panelState({ fresh: input?.fresh === true })
+    },
     'mapping.set': async (input) => {
       const path = input?.path === null || input?.path === undefined ? null : str(input.path, 'path')
       editMapping((raw) => setEntry(raw, { path, label: optional(input?.label, 'label') ?? undefined, provider: str(input?.provider, 'provider'), account: optional(input?.account, 'account'), spare: optional(input?.spare, 'spare') }))
@@ -453,6 +538,27 @@ export default function activate(orca) {
   } catch (e) {
     logOnce(`settings changes not followed: ${e?.message ?? e}`)
   }
+  // Claude's selected account is one small file: follow it, so a change made in Orca's account
+  // menu is in the history at once. Other providers are looked at on each sync and panel load.
+  let pointerTimer = null
+  const pointerChanged = () => {
+    clearTimeout(pointerTimer)
+    pointerTimer = setTimeout(() => void noticeOutside('claude'), 300)
+  }
+  try {
+    const watcher = watch(dirname(pointer), (_event, name) => {
+      if (!name || String(name).toLowerCase() === basename(pointer).toLowerCase()) pointerChanged()
+    })
+    watcher.on('error', (e) => logOnce(`account file not followed: ${e?.message ?? e}`))
+    disposables.push({ dispose: () => watcher.close() })
+  } catch (e) {
+    logOnce(`account file not followed: ${e?.message ?? e}`)
+  }
+  const poll = setInterval(() => void noticeOutside('claude'), POINTER_POLL_MS)
+  poll.unref?.()
+  disposables.push({ dispose: () => (clearInterval(poll), clearTimeout(pointerTimer)) })
+  void noticeOutside('claude')
+
   void refreshStatus()
   orca.log(`ai-account-by-project ${version ?? ''} active (config ${configPath}${dryRun ? ', dry run' : ''})`)
 }

@@ -20,7 +20,7 @@ const win = (window: string, pct: number, resetsIn: number, state: WindowUsage['
 
 /** A mapping with a default, one project of its own, and a spare for the default. */
 export const sampleState: PanelState = {
-  version: '0.6.0',
+  version: '0.6.1',
   configPath: 'C:\\Users\\me\\AppData\\Roaming\\orca\\ai-account-by-project.json',
   hasFile: true,
   error: null,

@@ -192,7 +192,7 @@ test('switch history: each switch is kept beside the mapping, newest first, ten 
   const worker = await start({ usage: limited(GLOBEX) })
   assert.deepEqual((await worker.request('state.get')).history, [])
   await worker.request('sync.now')
-  await until(() => existsSync(historyFile), 'the history file')
+  await until(() => existsSync(historyFile) && switches().length > 0, 'the history file')
   const [first] = switches()
   assert.deepEqual(
     [first.provider, first.from.toLowerCase(), first.to, first.where, first.cause, first.choice, first.dryRun],
@@ -291,4 +291,34 @@ test('open command in a dry run only logs, and the status bar item points at it'
   const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8'))
   assert.deepEqual(manifest.contributes.commands.map((c) => c.id), ['open', 'sync', 'toggle'])
   assert.equal(manifest.contributes.statusBarItems[0].command, 'open')
+})
+
+test('switch history: an account changed in Orca, not by the plugin, is kept too', async () => {
+  const pointerFile = join(data, 'claude-profiles', 'selected-host')
+  const homeOf = (id) => join(data, 'claude-profiles', id, 'home')
+  const worker = await start()
+  try {
+    // The first look only notes the account in use.
+    await until(() => existsSync(historyFile) && JSON.parse(readFileSync(historyFile, 'utf8')).seen?.claude === GLOBEX, 'the account noted')
+    assert.deepEqual(switches(), [])
+    // Picked in Orca's account menu: the file Orca keeps for Claude changes.
+    writeFileSync(pointerFile, homeOf(SPARE))
+    await until(() => switches().length === 1, 'the change from the account file')
+    const [h] = switches()
+    assert.deepEqual([h.provider, h.from, h.to, h.cause, h.where], ['claude', GLOBEX, SPARE, 'outside', null])
+    let s = await worker.request('state.get')
+    assert.deepEqual([s.history.length, s.history[0].why, s.history[0].choice], [1, 'changed in Orca, not by this plugin', 'primary'])
+    // Looking again changes nothing; a second change is a second row, newest first.
+    await worker.request('state.get')
+    assert.equal(switches().length, 1)
+    writeFileSync(pointerFile, homeOf(ACME))
+    s = await worker.request('state.get')
+    assert.deepEqual(s.history.map((x) => [x.from, x.to]), [[SPARE, ACME], [GLOBEX, SPARE]])
+    await until(() => true, '')
+    await new Promise((r) => setTimeout(r, 400)) // the watch may fire too: still two rows
+    assert.equal(switches().length, 2)
+  } finally {
+    writeFileSync(pointerFile, homeOf(GLOBEX))
+    await worker.deactivate()
+  }
 })

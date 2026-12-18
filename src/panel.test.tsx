@@ -27,7 +27,10 @@ test('shows the focused project, its account and both usage lines', async () => 
   assert.ok(drawn(view).includes('"title":"Now: notes"'))
   assert.ok(view.find({ type: 'Badge', text: 'Work' }))
   assert.match(texts(view), /Main account in use(?!:)/)
-  // Two bars for the project in focus, then one per usage window of every account.
+  // Two bars for the project in focus; All accounts starts closed, and opened adds one bar per
+  // usage window of every account.
+  assert.deepEqual(bars(view), ['Main (Work): session 72%', 'Spare (Work 2): session 7%'])
+  await view.toggle({ type: 'Collapsible', label: 'All accounts' })
   assert.deepEqual(bars(view), ['Main (Work): session 72%', 'Spare (Work 2): session 7%', 'Work: session 72%', 'Work: week 38%', 'Work 2: session 7%', 'Work 2: week 12%'])
   // The project in focus is the one whose accounts are shown: it inherits from Default.
   assert.equal(view.valueOf({ label: 'Project' }), 'c:/projects/notes')
@@ -99,6 +102,8 @@ test('no mapping, a paused switcher and a broken file each say so', async () => 
 
 test('all accounts: each one with its usage, the one in use, and when the limit comes at this rate', async () => {
   const view = await mount(panel, { host: worker(sampleState).host })
+  const all = { type: 'Collapsible', label: 'All accounts' }
+  await view.toggle(all)
   const tree = drawn(view)
   assert.ok(tree.includes('"title":"All accounts"'))
   assert.equal(view.findAll({ type: 'Badge', text: 'In use' }).length, 1)
@@ -110,6 +115,7 @@ test('all accounts: each one with its usage, the one in use, and when the limit 
 
   // On the spare: the limited account says when it resets and gives no forecast.
   const spare = await mount(panel, { host: worker(onSpareState).host })
+  await spare.toggle(all)
   assert.ok(drawn(spare).includes('"Session is at its limit and resets "'))
   assert.equal(count(drawn(spare), 'At this rate'), 0)
   assert.ok(bars(spare).includes('Work: session 100%'))
@@ -118,6 +124,7 @@ test('all accounts: each one with its usage, the one in use, and when the limit 
   // A window that has reset, a second provider, and a limit below 100%.
   const codex = { provider: 'codex', name: 'Codex', accounts: [{ id: 'cx', label: 'Team', selected: true, windows: [{ window: 'session', pct: 0, resetsAt: null, at: 1, state: 'ok' as const, hasReset: true }], limitAt: null, limitWindow: null }] }
   const more = await mount(panel, { host: worker({ ...sampleState, limits: { limitPercent: 80, keepSparePercent: 70 }, overview: [...sampleState.overview, codex] }).host })
+  await more.toggle(all)
   assert.match(texts(more), /Session has reset since Orca last read it/)
   assert.ok(more.find({ type: 'Heading', text: 'Codex' }))
   assert.equal(count(drawn(more), '"At this rate it reaches 80% "'), 2)

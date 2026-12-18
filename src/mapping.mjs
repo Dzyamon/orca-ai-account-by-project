@@ -140,7 +140,8 @@ const CAUSES = {
   'mapping changed': 'mapping changed',
   'limits changed': 'usage limits changed',
   'switched on': 'switching turned on',
-  'sync now': 'Sync now'
+  'sync now': 'Sync now',
+  outside: 'changed in Orca, not by this plugin'
 }
 
 /** The newest switches first, in the shape the panel shows; anything malformed in the file is dropped. */

@@ -43,8 +43,11 @@ The screenshots show sample accounts.
   - **Limit forecast:** while an account is in use, "At this rate it reaches its limit in 40m",
     worked out from Orca's recent usage readings. Nothing is shown when the account is idle or
     the limit window resets first.
-  - **All accounts:** every account of every provider with its usage bars and reset times.
-  - **Recent switches:** the last ten, each with the project, the time and the reason.
+  - **All accounts** (closed until you open it): every account of every provider with its usage
+    bars and reset times.
+  - **Recent switches:** the last ten, each with the project, the time and the reason. A change
+    made in Orca itself, in its account menu or by its own switching at a usage limit, is listed
+    too, as "changed in Orca, not by this plugin".
   - **Accounts for a project:** a form to choose the account and the spare for any Orca project
     or mapped folder.
   - **Usage limits and alerts:** the two usage thresholds, and the notification and status bar
@@ -145,7 +148,8 @@ node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
 - Reads its own mapping file. The panel and the CLI also write it, each with a backup of the
   previous version (the panel keeps the last 20 in `ai-account-by-project-backups` beside it).
 - Writes `ai-account-by-project-history.json` beside the mapping: the last ten switches
-  (time, provider, the two accounts, project, reason). Nothing else is kept.
+  (time, provider, the two accounts, project, reason) and the account id of each provider as
+  last seen. Nothing else is kept.
 - Reads the names and folders of your Orca projects, to list them in the panel.
 - It does not read credentials or tokens, does not use the network, and collects nothing.
 

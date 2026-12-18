@@ -202,7 +202,7 @@ function overview(s: PanelState) {
   if (groups.length === 0) return null
   const many = groups.length > 1
   return (
-    <Collapsible title="All accounts" description="Usage of every account, as Orca last read it" defaultOpen>
+    <Collapsible title="All accounts" description="Usage of every account, as Orca last read it">
       <Stack gap="md">
         {groups.map((g) => (
           <Stack gap="sm" key={g.provider}>
