@@ -141,6 +141,8 @@ const CAUSES = {
   'limits changed': 'usage limits changed',
   'switched on': 'switching turned on',
   'sync now': 'Sync now',
+  'usage limit': 'usage limit',
+  'limit reset': 'limit reset',
   outside: 'changed in Orca, not by this plugin'
 }
 
@@ -161,7 +163,8 @@ export function historyRows(history, limit = 10) {
       toLabel: h.toLabel ?? `account ${String(h.to).slice(0, 8)}`,
       where: h.where ?? null,
       label: h.label ?? null,
-      why: CAUSES[h.cause] ?? (typeof h.cause === 'string' && h.cause ? h.cause : 'project'),
+      // Before v0.6.4 the move back to the main account was also saved as 'usage limit'.
+      why: (h.cause === 'usage limit' && h.choice !== 'spare' ? CAUSES['limit reset'] : CAUSES[h.cause]) ?? (typeof h.cause === 'string' && h.cause ? h.cause : 'project'),
       choice: h.choice === 'spare' ? 'spare' : 'primary',
       reason: h.reason ? plainReason(h.reason) : null,
       dryRun: h.dryRun === true

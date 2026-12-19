@@ -187,7 +187,7 @@ export function createSwitcher(deps) {
           return
         }
         const which = r.spare ? ` ${r.choice}: ${r.reason}` : ''
-        const info = { cause: why, where, label: r.label, choice: r.choice, reason: r.spare ? r.reason : null }
+        const info = { cause: only?.get?.(r.provider) ?? why, where, label: r.label, choice: r.choice, reason: r.spare ? r.reason : null }
         const done = await ensureSelected(r.provider, r.account, `${why} ${where} -> ${r.label} (${r.via})${which}`, info).catch(() => null)
         r.switched = done?.switched === true
         r.was = done?.was ?? null
@@ -220,7 +220,8 @@ export function createSwitcher(deps) {
       if (!ctx?.workspaceId) return null
       const view = await inspect(ctx.workspaceId, cfg)
       if (!view) return null
-      const due = new Set()
+      // provider -> why: 'usage limit' on the way to the spare, 'limit reset' on the way back.
+      const due = new Map()
       for (const r of view.results) {
         if (!r.spare) continue
         const now = atLimit(r)
@@ -229,10 +230,11 @@ export function createSwitcher(deps) {
         if (before === undefined ? !now : before === now) continue
         const cur = await currentAccount(r.provider, false).catch(() => null)
         if (cur !== null && sameAccount(cur, r.account)) continue
-        due.add(r.provider)
+        due.set(r.provider, now ? 'usage limit' : 'limit reset')
       }
       if (due.size === 0) return null
-      return await syncToWorkspace(ctx.workspaceId, 'usage limit', due)
+      const why = [...due.values()].includes('usage limit') ? 'usage limit' : 'limit reset'
+      return await syncToWorkspace(ctx.workspaceId, why, due)
     } finally {
       checking = false
     }

@@ -309,7 +309,8 @@ test('usage while in focus: the main account reaching its limit moves to the spa
   let t = NOW
   let readings = usageOf(GLOBEX, 95, NOW + 3600e3)
   const synced = []
-  const { sw, state, flush } = fake({ claude: home(GLOBEX), focus: GLOBEX_WS, now: () => t, readings: () => readings, onSync: (_v, why) => synced.push(why) })
+  const switched = []
+  const { sw, state, flush } = fake({ claude: home(GLOBEX), focus: GLOBEX_WS, now: () => t, readings: () => readings, onSync: (_v, why) => synced.push(why), onSwitch: (s) => switched.push(s) })
   focusOn(sw, GLOBEX_WS)
   await flush()
   assert.deepEqual(state.selects, [])
@@ -326,6 +327,8 @@ test('usage while in focus: the main account reaching its limit moves to the spa
   t = NOW + 3601e3
   await sw.checkLimits()
   assert.deepEqual(state.selects, [`claude=${SPARE}`, `claude=${GLOBEX}`])
+  assert.equal(synced.at(-1), 'limit reset')
+  assert.deepEqual(switched.map((s) => [s.cause, s.choice]), [['usage limit', 'spare'], ['limit reset', 'primary']])
 })
 
 test('usage while in focus: a choice made by hand is left alone until the decision changes', async () => {

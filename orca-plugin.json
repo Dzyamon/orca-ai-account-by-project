@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "ai-account-by-project",
   "name": "AI account by project",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Picks the account of every Orca agent provider (Claude, Codex, OpenCode, Devin, Antigravity) and per-agent env such as GEMINI_CLI_HOME from the project folder, with an optional spare account for when the main one is at its usage limit. Panel, status bar item and a mapping file in Orca's data folder.",
   "engines": {
     "orca": ">=1.4.313"

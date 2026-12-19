@@ -297,3 +297,12 @@ test('statusLine: the tooltip stays within Orca\'s 256 characters, dropping the 
   assert.ok(many.tooltip.length <= TOOLTIP_MAX, many.tooltip.length)
   assert.ok(many.tooltip.endsWith('…'))
 })
+
+test('historyRows: the move back after a reset reads "limit reset", also for entries saved before v0.6.4', () => {
+  const rows = historyRows([
+    { at: 3, provider: 'claude', to: 'a', cause: 'limit reset', choice: 'primary' },
+    { at: 2, provider: 'claude', to: 'a', cause: 'usage limit', choice: 'primary' },
+    { at: 1, provider: 'claude', to: 'b', cause: 'usage limit', choice: 'spare' }
+  ])
+  assert.deepEqual(rows.map((r) => r.why), ['limit reset', 'limit reset', 'usage limit'])
+})
