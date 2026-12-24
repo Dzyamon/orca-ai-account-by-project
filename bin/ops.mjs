@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // AI account by project: operations CLI. Usage: node bin/ops.mjs <command> [args]   (see README.md)
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CONFIG_FILE, PROVIDERS, SYSTEM, accountFromPointer, chooseAccount, defaultConfigPath, findAccount, limitStatus, normalizePath, parseConfig, profileHome, readAccountList, resolveTargets, sameAccount } from '../src/core.mjs'
+import { CONFIG_FILE, PROVIDERS, SYSTEM, accountFromPointer, chooseAccount, defaultConfigPath, findAccount, limitStatus, normalizePath, parseConfig, pathFromWorkspaceId, profileHome, providerOfAgent, readAccountList, resolveTargets, sameAccount } from '../src/core.mjs'
 import { orcaCli, orcaDataDir } from '../src/paths.mjs'
+import { sendToChat } from './send.mjs'
 
 const ROOT = resolvePath(dirname(fileURLToPath(import.meta.url)), '..')
 // The plugin is this folder when the manifest sits at its root, else the `plugin` folder next to bin.
@@ -18,6 +19,9 @@ const BACKUPS = process.env.ORCA_PROFILE_SWITCH_BACKUPS || (PLUGIN_DIR === ROOT 
 const POINTER = join(ORCA_DATA, 'claude-profiles', 'selected-host')
 const READINGS = process.env.ORCA_PROFILE_SWITCH_READINGS || join(ORCA_DATA, 'orca-usage-readings.json')
 const STATE_DB = join(ORCA_DATA, 'profiles', 'local-default', 'profile-state.db')
+const SESSION_DB = join(ORCA_DATA, 'agent-session-domain.db')
+const SEND_LOCK = join(dirname(CONFIG), 'ai-account-by-project-send.lock')
+const SEND_LOCK_STALE_MS = 5 * 60_000 // longer than any one send
 const PLUGIN_IDS = ['ai-account-by-project', 'claude-account-by-project'] // current, then v0.1
 
 const EMPTY = { enabled: true, followFocus: true, launchHook: true, default: {}, rules: [] }
@@ -104,7 +108,7 @@ function parseFlags(args) {
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
     if (!a.startsWith('--')) flags._.push(a)
-    else if (['--dry-run', '--orca-add', '--keep-account', '--folder', '--git'].includes(a)) flags[a.slice(2)] = true
+    else if (['--dry-run', '--orca-add', '--keep-account', '--folder', '--git', '--json'].includes(a)) flags[a.slice(2)] = true
     else if (i + 1 >= args.length || args[i + 1].startsWith('--')) throw new Error(`${a} needs a value`)
     else if (a === '--env') flags.env.push(args[++i])
     else flags[a.slice(2)] = args[++i]
@@ -225,6 +229,135 @@ function cmdSync(args) {
     console.log(`${path} -> ${p}: selected ${label(p, d.account)} (was ${label(p, active)})`)
   }
   if (Object.keys(t.accounts).length === 0) console.log(`${path}: no provider accounts set, nothing to select`)
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/** One `ops send` at a time: two at once would put each other's account back too early. */
+async function sendLock() {
+  const until = Date.now() + 120_000
+  for (;;) {
+    try {
+      writeFileSync(SEND_LOCK, String(process.pid), { flag: 'wx' })
+      return () => {
+        try {
+          unlinkSync(SEND_LOCK)
+        } catch {}
+      }
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e
+      let age = 0
+      try {
+        age = Date.now() - statSync(SEND_LOCK).mtimeMs
+      } catch {
+        continue // just released
+      }
+      if (age > SEND_LOCK_STALE_MS) {
+        try {
+          unlinkSync(SEND_LOCK)
+        } catch {}
+        continue
+      }
+      if (Date.now() >= until) throw new Error(`another ops send is running (${SEND_LOCK}); nothing was sent`)
+      await sleep(500)
+    }
+  }
+}
+
+/**
+ * Which account took a message. Orca numbers every start of a chat's agent (its fence), and keeps
+ * that number on both the message and the start, which names the account. Reads only those
+ * columns, read-only. undefined: not taken yet, or Orca's tables have changed.
+ */
+async function launchedAccount(sessionId, messageId) {
+  if (!messageId) return undefined
+  let db
+  try {
+    const { DatabaseSync } = await import('node:sqlite')
+    db = new DatabaseSync(SESSION_DB, { readOnly: true })
+    const msg = db.prepare('select dispatch_state state, dispatch_fence fence from journal_submission_attempts where session_id = ? and message_id = ? and current = 1').get(sessionId, messageId)
+    if (!msg || msg.state !== 'accepted' || msg.fence === null) return undefined
+    const start = db
+      .prepare("select json_extract(record_json, '$.launchedAccount.fence') fence, json_extract(record_json, '$.launchedAccount.route') route, json_extract(record_json, '$.launchedAccount.accountId') account from agent_session_records where session_id = ?")
+      .get(sessionId)
+    if (!start || start.fence !== msg.fence) return undefined
+    return { account: start.account ?? (start.route === 'system' ? SYSTEM : null) }
+  } catch {
+    return undefined
+  } finally {
+    db?.close()
+  }
+}
+
+/** send <chat id> <message | -> [--wait <seconds>] [--json] [--dry-run]   ("-" reads the message from stdin) */
+async function cmdSend(args) {
+  // The message is free text: take it before the flags are read, so it may start with "--".
+  const [rawId, message, ...more] = args
+  if (!rawId || message === undefined) throw new Error('usage: send <chat id> <message | -> [--wait <seconds>] [--json] [--dry-run]')
+  const f = parseFlags(more)
+  if (f._.length) throw new Error('put the message in quotes, or pass "-" and give it on stdin')
+  const wait = f.wait === undefined ? 60 : Number(f.wait)
+  if (!Number.isFinite(wait) || wait < 0) throw new Error('--wait needs a number of seconds')
+  const id = rawId.replace(/^orca_session_id:/i, '')
+  const text = message === '-' ? readFileSync(0, 'utf8') : message
+  const cfg = config()
+  const workspaces = () => orcaJson(['worktree', 'ps']).worktrees ?? []
+  let repos
+  const projectPath = (repoId) => (repos ??= new Map(orcaJson(['repo', 'list']).repos.map((r) => [r.id, r.path]))).get(repoId) ?? null
+  const place = (w) => ({ id: w.worktreeId, path: w.path, projectPath: projectPath(w.repoId) })
+  const selected = (p) => {
+    // Claude's selection is one small file: far quicker than asking the CLI, so the switch is shorter.
+    const quick = p === 'claude' ? pointerAccount() : null
+    if (quick) return quick
+    listCache.delete(p)
+    return accounts(p).active
+  }
+  const res = await sendToChat(
+    {
+      chat: (sid) => {
+        const at = orcaJson(['agent', 'show', sid]).places?.[0]
+        if (!at) return null
+        const c = { kind: at.kind, agent: at.agent, provider: providerOfAgent(at.agent), state: at.state, title: at.title, id: at.worktreeId }
+        c.path = pathFromWorkspaceId(at.worktreeId)
+        if (!c.path) Object.assign(c, { path: workspaces().find((w) => w.worktreeId === at.worktreeId)?.path ?? null })
+        c.projectPath = projectPath(String(at.worktreeId).split('::')[0])
+        if (!c.path && !c.projectPath) throw new Error(`cannot tell which folder the chat ${sid} works in; nothing was sent`)
+        return c
+      },
+      focus: () => {
+        const w = workspaces().find((x) => x.isActive)
+        return w ? place(w) : null
+      },
+      choose: (p, at) => {
+        const a = resolveTargets(cfg, { workspacePath: at.path, projectPath: at.projectPath }).accounts[p]
+        if (!cfg.enabled || !a) return null
+        readingsCache = undefined
+        return decision(cfg, p, a).account
+      },
+      selected,
+      select: (p, account) => {
+        orcaJson(['account', 'select', '--agent', p, '--account', account])
+        listCache.delete(p)
+      },
+      deliver: (sid, body) => orcaJson(['agent', 'send', sid, body]).receipt?.chat?.operationId ?? null,
+      launched: launchedAccount,
+      lock: sendLock,
+      sleep,
+      now: () => Date.now(),
+      log: (m) => console.error(m)
+    },
+    { id, text, waitMs: wait * 1000, dryRun: f['dry-run'] === true }
+  )
+  const name = (a) => label(res.provider, a)
+  if (f.json) console.log(JSON.stringify(res))
+  else if (f['dry-run']) {
+    console.log(`Chat "${res.title}" uses ${res.wanted ? name(res.wanted) : 'whatever is selected (nothing is mapped)'}; selected now: ${res.provider ? name(res.selected) : '(no account provider)'}${res.busy ? '; the chat is busy, so send would wait for it' : ''}`)
+    console.log('[dry run] nothing was sent')
+  } else if (!res.sent) console.log(`Not sent: the chat "${res.title}" was still busy after ${wait} s`)
+  else if (!res.wanted) console.log(`Sent to "${res.title}" (${res.reason})`)
+  else console.log(`Sent to "${res.title}"${res.ok ? ` on ${name(res.ran)}` : ''}${res.restored ? `; ${res.provider} is back on ${name(res.restored)}` : ''}`)
+  if (res.sent && !res.ok) console.error(res.ran ? `warning: it ran on ${name(res.ran)}, not ${name(res.wanted)}: the account changed during the send` : `warning: Orca did not confirm in time which account it runs on (wanted ${name(res.wanted)})`)
+  if (!res.sent && !f['dry-run']) process.exitCode = 2
 }
 
 function writeConfig(raw, why) {
@@ -408,6 +541,7 @@ const commands = {
   resolve: () => cmdResolve(rest[0]),
   status: () => cmdStatus(),
   sync: () => cmdSync(rest),
+  send: () => cmdSend(rest),
   add: () => cmdAdd(rest),
   remove: () => cmdRemove(rest),
   list: () => cmdList(),
@@ -423,6 +557,8 @@ if (!commands[cmd]) {
              (A = account id, email, label or "system"; "inherit" removes it; every provider is optional)
   remove <path> [--dry-run]
   sync [path] [--dry-run]
+  send <chat id> <message | -> [--wait <seconds>] [--json] [--dry-run]
+             (sends to a chat on its own project's account, then puts the selection back; exit 2 = busy, not sent)
   install [--approve <fingerprint>] | uninstall [--keep-account]`)
   process.exit(cmd ? 1 : 0)
 }

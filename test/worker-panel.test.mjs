@@ -303,6 +303,7 @@ test('switch history: an account changed in Orca, not by the plugin, is kept too
   try {
     // The first look only notes the account in use.
     await until(() => existsSync(historyFile) && JSON.parse(readFileSync(historyFile, 'utf8')).seen?.claude === GLOBEX, 'the account noted')
+    await new Promise((r) => setTimeout(r, 600)) // past the start-up focus sync, which would select the project's account again
     assert.deepEqual(switches(), [])
     // Picked in Orca's account menu: the file Orca keeps for Claude changes.
     const drawn = worker.host.callsOf('statusBar.update').length

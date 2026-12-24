@@ -4,8 +4,9 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameS
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CONFIG_FILE, PROVIDERS, defaultConfigPath, parseConfig, pickPluginKey, readAccountList, sameAccount } from './core.mjs'
+import { CONFIG_FILE, PROVIDERS, defaultConfigPath, parseConfig, pickPluginKey, readAccountList } from './core.mjs'
 import { EMPTY_MAPPING, PROVIDER_NAMES, accountLabel, buildPanelState, focusRows, lacksSentence, plainReason, selectedRows, spareLacks, setEnabled, setEntry, setLimits, statusLine } from './mapping.mjs'
+import { createHistory } from './history.mjs'
 import { orcaCli as findOrcaCli, orcaDataDir as findOrcaDataDir } from './paths.mjs'
 import { createSwitcher } from './switcher.mjs'
 
@@ -167,121 +168,24 @@ export default function activate(orca) {
     }
   }
 
-  /**
-   * The history file beside the mapping: `switches`, newest first, and `seen`, the account of each
-   * provider as the plugin last saw it, so that a change made in Orca (its account menu, or its
-   * own switching at a usage limit) shows up next to the plugin's own switches.
-   */
-  function readHistoryFile() {
-    try {
-      const file = JSON.parse(readFileSync(historyPath, 'utf8'))
-      const seen = file?.seen && typeof file.seen === 'object' && !Array.isArray(file.seen) ? file.seen : {}
-      return { seen: { ...seen }, switches: Array.isArray(file?.switches) ? file.switches : [] }
-    } catch {
-      return { seen: {}, switches: [] }
-    }
-  }
-
-  function writeHistoryFile(file) {
-    mkdirSync(dirname(historyPath), { recursive: true })
-    const tmp = `${historyPath}.tmp-${process.pid}`
-    writeFileSync(tmp, JSON.stringify({ version: 1, seen: file.seen, switches: file.switches.slice(0, HISTORY_KEPT) }, null, 2) + '\n')
-    renameSync(tmp, historyPath)
-  }
-
-  const readHistory = () => readHistoryFile().switches
-
-  const outsideEntry = (provider, from, to, at, list) => ({
-    at,
-    provider,
-    from,
-    fromLabel: accountLabel(list, from),
-    to,
-    toLabel: accountLabel(list, to),
-    where: null,
-    label: null,
-    cause: 'outside',
-    choice: null,
-    reason: null
+  const history = createHistory({
+    path: historyPath,
+    kept: HISTORY_KEPT,
+    dryRun,
+    current: (provider) => sw.current(provider),
+    listsFor: (providers) => listsFor(providers),
+    changed: () => changed(),
+    redraw: () => void refreshStatus(),
+    log: (m) => orca.log(m),
+    logOnce
   })
-
-  // Providers this plugin is switching right now: their change is its own, not one made in Orca.
-  const ownSwitches = new Map()
-
-  /** Adds one switch to the history file, one write at a time, and tells the panel. */
-  let historyTurn = Promise.resolve()
-  function recordSwitch(ev) {
-    historyTurn = historyTurn
-      .then(async () => {
-        const lists = await listsFor([ev.provider])
-        const file = readHistoryFile()
-        const earlier = []
-        if (!dryRun) {
-          // A dry run selects nothing, so it leaves what was seen alone.
-          const before = file.seen[ev.provider]
-          if (before && ev.from && !sameAccount(before, ev.from)) earlier.push(outsideEntry(ev.provider, before, ev.from, ev.at - 1, lists[ev.provider]))
-          file.seen[ev.provider] = ev.to
-          ownSwitches.delete(ev.provider)
-        }
-        const entry = {
-          at: ev.at,
-          provider: ev.provider,
-          from: ev.from ?? null,
-          fromLabel: ev.from ? accountLabel(lists[ev.provider], ev.from) : null,
-          to: ev.to,
-          toLabel: accountLabel(lists[ev.provider], ev.to),
-          where: ev.where ?? null,
-          label: ev.label ?? null,
-          cause: ev.cause ?? null,
-          choice: ev.choice ?? null,
-          reason: ev.reason ?? null,
-          ...(dryRun ? { dryRun: true } : {})
-        }
-        writeHistoryFile({ seen: file.seen, switches: [entry, ...earlier, ...file.switches] })
-        changed()
-      })
-      .catch((e) => logOnce(`switch history not saved: ${e?.message ?? e}`))
-    return historyTurn
-  }
-
-  /**
-   * Compares a provider's account with the one last seen and keeps a change made in Orca. The
-   * first look only notes the account. Runs in turn with recordSwitch, so it never takes the
-   * plugin's own switch for one made in Orca.
-   */
-  function noticeOutside(provider) {
-    if (dryRun && provider !== 'claude') return historyTurn // a dry run lists no accounts
-    historyTurn = historyTurn
-      .then(async () => {
-        if (ownSwitches.has(provider)) return
-        const now = await sw.current(provider).catch(() => null)
-        if (typeof now !== 'string' || now === '') return
-        const file = readHistoryFile()
-        const before = file.seen[provider]
-        if (before && sameAccount(before, now)) return
-        file.seen[provider] = now
-        if (before) {
-          const lists = await listsFor([provider])
-          file.switches.unshift(outsideEntry(provider, before, now, Date.now(), lists[provider]))
-          orca.log(`${provider}: account changed in Orca, from ${before} to ${now}`)
-        }
-        writeHistoryFile(file)
-        if (before) {
-          changed()
-          void refreshStatus()
-        }
-      })
-      .catch((e) => logOnce(`account change not noted: ${e?.message ?? e}`))
-    return historyTurn
-  }
 
   /** Looks at every provider the mapping names (Claude always, its file is cheap to read). */
   function noticeAll() {
     const named = new Set(['claude'])
     const cfg = readMapping().cfg
     for (const rule of [cfg?.default, ...(cfg?.rules ?? [])]) for (const p of Object.keys(rule?.accounts ?? {})) named.add(p)
-    for (const p of named) if (PROVIDERS.includes(p)) void noticeOutside(p)
-    return historyTurn
+    return Promise.all([...named].filter((p) => PROVIDERS.includes(p)).map((p) => history.noticeOutside(p)))
   }
 
   switcher = createSwitcher({
@@ -315,11 +219,11 @@ export default function activate(orca) {
       dryRun ? { active: null, accounts: [] } : readAccountList(provider, await runOrca(orcaCli, ['account', 'list', '--agent', provider])),
     selectAccount: async (provider, id) => {
       if (dryRun) return orca.log(`[dry run] would run: orca account select --agent ${provider} --account ${id}`)
-      ownSwitches.set(provider, id)
+      const mark = history.begin(provider)
       try {
         await runOrca(orcaCli, ['account', 'select', '--agent', provider, '--account', id])
       } catch (e) {
-        ownSwitches.delete(provider)
+        history.cancel(provider, mark)
         throw e
       }
     },
@@ -327,7 +231,7 @@ export default function activate(orca) {
       void afterSync(view)
     },
     onSwitch: (ev) => {
-      recordSwitch(ev)
+      void history.record(ev)
     }
   })
   const sw = switcher
@@ -386,7 +290,7 @@ export default function activate(orca) {
         statusBar: await setting('statusBar', true),
         readings: readReadings(),
         now: Date.now(),
-        history: readHistory()
+        history: history.switches()
       }),
       dryRun
     }
@@ -558,7 +462,7 @@ export default function activate(orca) {
   const pointerChanged = () => {
     clearTimeout(pointerTimer)
     // Redraw the status bar item too, whoever made the change.
-    pointerTimer = setTimeout(() => void noticeOutside('claude').then(() => refreshStatus()), 300)
+    pointerTimer = setTimeout(() => void history.noticeOutside('claude').then(() => refreshStatus()), 300)
   }
   try {
     const watcher = watch(dirname(pointer), (_event, name) => {
@@ -590,12 +494,12 @@ export default function activate(orca) {
     logOnce(`usage readings not followed: ${e?.message ?? e}`)
   }
   const poll = setInterval(() => {
-    void noticeOutside('claude')
+    void history.noticeOutside('claude')
     checkUsage()
   }, POINTER_POLL_MS)
   poll.unref?.()
   disposables.push({ dispose: () => (clearInterval(poll), clearTimeout(pointerTimer)) })
-  void noticeOutside('claude')
+  void history.noticeOutside('claude')
   checkUsage()
 
   void refreshStatus()

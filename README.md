@@ -144,9 +144,18 @@ node bin/ops.mjs remove <path>
 node bin/ops.mjs status                    # selected accounts, usage, the choice per rule and why
 node bin/ops.mjs dry-run                   # every Orca workspace and what focusing it would do
 node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
+node bin/ops.mjs send <chat id> "<message>" # send to a chat on its own project's account
 ```
 
 `sync` is useful right before something starts agents for a project you are not focused on.
+
+`send` is for scripts and automations that message a chat you may not be focused on. An open Orca
+chat takes the selected account when its next turn starts, so such a message would run on the
+account of the project in focus. `send` waits until the chat is idle (`--wait <seconds>`, 60 by
+default; then exit code 2 and nothing is sent), selects the chat's account, sends, waits until
+Orca has recorded which account took the message, and puts the selection back. It warns when the
+message ran on another account. `-` as the message reads it from stdin; `--dry-run` sends nothing.
+The chat id is the one `orca agent list` shows.
 
 ## What it touches
 
@@ -159,6 +168,8 @@ node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
   (time, provider, the two accounts, project, reason) and the account id of each provider as
   last seen. Nothing else is kept.
 - Reads the names and folders of your Orca projects, to list them in the panel.
+- `ops send` only: reads from Orca's `agent-session-domain.db`, read-only, which account took the
+  message it sent (never the messages), and keeps a lock file beside the mapping while it runs.
 - It does not read credentials or tokens, does not use the network, and collects nothing.
 
 ## Limits
@@ -167,7 +178,10 @@ node bin/ops.mjs sync <path> [--dry-run]   # select the accounts for a path now
   what the chats use. Orca's own usage indicator shows the selected account, not the one a
   given chat started on. Terminal agents that are already running keep their account.
 - Chats started in a workspace you are not focused on use whatever is selected at that moment.
-  Orca has no hook for chat launches; only terminal launches are set per launch.
+  Orca has no hook for chat launches; only terminal launches are set per launch. The same goes for
+  messages that reach a background chat, such as an automation's or a worker's report: use
+  `ops send` in your own scripts. Messages Orca delivers itself cannot be covered. During a
+  `send` (some seconds) the chat's account is the selected one for all of Orca.
 - The usage readings file and the Claude pointer file are Orca internals, not a public API. A
   future Orca release may change them. The plugin then falls back to the main account, or keeps
   the current selection when there is no reading. The forecast and the usage bars then show
